@@ -24,6 +24,26 @@ import static org.junit.Assert.*;
 public class JsonSchemaTypeMapperTest {
 
     @Test
+    public void cachedPropertyUsesTheRequestLanguageWithoutChangingItsDefinition() {
+        var property = SimplePropertyMetadata.of("online", "在线设备", LongType.GLOBAL);
+        property.setDescription("当前在线设备");
+        property.expand("i18nMessages", Map.of(
+            "name", Map.of("en", "Online devices", "ja", "オンライン"),
+            "description", Map.of("en", "Currently online devices", "ja", "現在オンラインのデバイス")));
+        var english = org.hswebframework.web.i18n.LocaleUtils.doWith(java.util.Locale.ENGLISH,
+            () -> JsonSchemaTypeMapper.mapFromProperty(property));
+        var japanese = org.hswebframework.web.i18n.LocaleUtils.doWith(java.util.Locale.JAPANESE,
+            () -> JsonSchemaTypeMapper.mapFromProperty(property));
+        assertEquals("Online devices", english.path("title").asText());
+        assertEquals("Currently online devices", english.path("description").asText());
+        assertEquals("オンライン", japanese.path("title").asText());
+        assertEquals("現在オンラインのデバイス", japanese.path("description").asText());
+        assertEquals("integer", english.path("type").asText());
+        assertEquals("在线设备", property.getName());
+        assertEquals("当前在线设备", property.getDescription());
+    }
+
+    @Test
     public void preservesNumericEnumCodesAndLabels() {
         EnumType type = new EnumType();
         type.setValueType(new LongType());

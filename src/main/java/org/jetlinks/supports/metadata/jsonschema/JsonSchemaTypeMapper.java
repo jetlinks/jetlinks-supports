@@ -121,10 +121,10 @@ public class JsonSchemaTypeMapper {
         }
         // 基本信息
         if (propertyMetadata.getName() != null) {
-            schema.put("title", propertyMetadata.getName());
+            schema.put("title", propertyMetadata.getI18nName());
         }
         if (propertyMetadata.getDescription() != null) {
-            schema.put("description", propertyMetadata.getDescription());
+            schema.put("description", propertyMetadata.getI18nDescription());
         }
 
         DataType dataType = propertyMetadata.getValueType();
