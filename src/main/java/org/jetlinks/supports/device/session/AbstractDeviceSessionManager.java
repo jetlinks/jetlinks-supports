@@ -8,6 +8,7 @@ import org.jctools.maps.NonBlockingHashMap;
 import org.jetlinks.core.device.DeviceOperator;
 import org.jetlinks.core.device.session.DeviceSessionEvent;
 import org.jetlinks.core.device.session.DeviceSessionInfo;
+import org.jetlinks.core.device.session.DeviceSessionObservationRequest;
 import org.jetlinks.core.device.session.DeviceSessionReadResult;
 import org.jetlinks.core.device.session.DeviceSessionStatistics;
 import org.jetlinks.core.device.session.DeviceSessionManager;
@@ -296,6 +297,22 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             return Flux.empty();
         }
         return Flux.just(DeviceSessionInfo.of(getCurrentServerId(), session));
+    }
+
+    protected Flux<DeviceSessionInfo> getLocalDeviceSessionObservations(DeviceSessionObservationRequest request) {
+        return Flux.defer(() -> {
+            DeviceSessionRef ref = localSessions.get(request.deviceId());
+            DeviceSession session = ref == null ? null : ref.loaded;
+            if (session == null) return Flux.empty();
+            return Flux.just(DeviceSessionInfo.of(getCurrentServerId(), session, request.properties(), request.metadata()));
+        });
+    }
+
+    @Override
+    public Mono<DeviceSessionReadResult> getDeviceSessionObservations(DeviceSessionObservationRequest request) {
+        if (!StringUtils.hasText(request.deviceId())) return Mono.empty();
+        return readSessionNode(getCurrentServerId(), () -> getLocalDeviceSessionObservations(request))
+            .map(AbstractDeviceSessionManager::sessionResult);
     }
 
     /** Read only the requested local session; no registry scan or connection identity DTOs. */

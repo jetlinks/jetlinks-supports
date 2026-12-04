@@ -31,6 +31,43 @@ import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 public class ScalecubeRpcManagerTest {
+    public interface ObservationView {
+        @org.jetlinks.core.annotation.metric.Gauge long getValue();
+    }
+
+    @Test
+    public void deviceObservationSnapshotsRoundTripThroughRpc() {
+        var view = new org.jetlinks.core.monitor.metrics.ObjectMetrics<>(ObservationView.class, () -> Long.MAX_VALUE);
+        var request = new org.jetlinks.core.device.session.DeviceSessionObservationRequest("device", java.util.List.of("value"), true);
+        var registration = manager2.registerService(new org.jetlinks.supports.device.session.ClusterDeviceSessionManager.ServiceImpl(() -> null) {
+            @Override
+            public Flux<org.jetlinks.core.device.session.DeviceSessionInfo> deviceObservations(
+                org.jetlinks.core.device.session.DeviceSessionObservationRequest received) {
+                org.junit.Assert.assertEquals(request, received);
+                var info = new org.jetlinks.core.device.session.DeviceSessionInfo();
+                info.setDeviceId(received.deviceId());
+                info.setServerId(manager2.currentServerId());
+                var connection = new org.jetlinks.core.device.session.DeviceConnectionInfo();
+                connection.setId("connection");
+                connection.setObservation(view.sample("connection", received.properties(), received.metadata()));
+                info.setConnections(java.util.List.of(connection));
+                return Flux.just(info);
+            }
+        });
+        try {
+            var service = Mono.defer(() -> manager1.getService(manager2.currentServerId(),
+                    org.jetlinks.supports.device.session.ClusterDeviceSessionManager.Service.class))
+                .repeatWhenEmpty(repeat -> repeat.delayElements(Duration.ofMillis(100)).take(50))
+                .block(Duration.ofSeconds(10));
+            org.junit.Assert.assertNotNull(service);
+            var response = service.deviceObservations(request).single().block(Duration.ofSeconds(10));
+            org.junit.Assert.assertEquals("device", response.getDeviceId());
+            var snapshot = response.getConnections().get(0).getObservation();
+            org.junit.Assert.assertEquals(view.sample("connection").instanceId(), snapshot.instanceId());
+            org.junit.Assert.assertEquals(Long.MAX_VALUE, snapshot.values().get("value").value());
+            org.junit.Assert.assertNotNull(snapshot.metadata());
+        } finally { registration.dispose(); }
+    }
     ExtendedCluster cluster1, cluster2, cluster3;
     Member node1, node2, node3;
     ScalecubeRpcManager manager1, manager2, manager3;
