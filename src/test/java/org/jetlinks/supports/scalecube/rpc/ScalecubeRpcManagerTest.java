@@ -49,7 +49,10 @@ public class ScalecubeRpcManagerTest {
                 info.setServerId(manager2.currentServerId());
                 var connection = new org.jetlinks.core.device.session.DeviceConnectionInfo();
                 connection.setId("connection");
-                connection.setObservation(view.sample("connection", received.properties(), received.metadata()));
+                var metrics = new org.jetlinks.core.server.ConnectionMetricsInfo()
+                    .withObservation(view.sample("connection", received.properties(), received.metadata()));
+                metrics.setAvailable(false);
+                connection.setMetrics(metrics);
                 info.setConnections(java.util.List.of(connection));
                 return Flux.just(info);
             }
@@ -62,7 +65,8 @@ public class ScalecubeRpcManagerTest {
             org.junit.Assert.assertNotNull(service);
             var response = service.deviceObservations(request).single().block(Duration.ofSeconds(10));
             org.junit.Assert.assertEquals("device", response.getDeviceId());
-            var snapshot = response.getConnections().get(0).getObservation();
+            org.junit.Assert.assertFalse(response.getMetrics().isAvailable());
+            var snapshot = response.getConnections().get(0).getMetrics().getObservation();
             org.junit.Assert.assertEquals(view.sample("connection").instanceId(), snapshot.instanceId());
             org.junit.Assert.assertEquals(Long.MAX_VALUE, snapshot.values().get("value").value());
             org.junit.Assert.assertNotNull(snapshot.metadata());
