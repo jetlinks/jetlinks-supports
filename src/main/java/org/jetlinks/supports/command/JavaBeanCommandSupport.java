@@ -478,13 +478,19 @@ public class JavaBeanCommandSupport extends AbstractCommandSupport {
         if (StringUtils.hasText(annotation.id())) {
             metadata.setId(annotation.id());
         }
-        //命令名称
+        // 保留声明和资源键，读取文案时再按请求语言解析，不能在模板初始化时固定语言。
+        Map<String, Object> messageKeys = new HashMap<>();
         if (StringUtils.hasText(annotation.name())) {
-            metadata.setName(LocaleUtils.resolveMessage(annotation.name(), annotation.name()));
+            metadata.setName(annotation.name());
+            messageKeys.put("name", List.of(annotation.name()));
         }
         //命令描述
         if (StringUtils.hasText(annotation.description())) {
-            metadata.setDescription(LocaleUtils.resolveMessage(annotation.description(), annotation.description()));
+            metadata.setDescription(annotation.description());
+            messageKeys.put("description", List.of(annotation.description()));
+        }
+        if (!messageKeys.isEmpty()) {
+            MetadataUtils.mergeExpands(metadata.getExpands(), Map.of(MetadataUtils.I18N_KEYS, messageKeys));
         }
 
         // Preserve method precedence for ordinary options while rejecting conflicting command semantics.
