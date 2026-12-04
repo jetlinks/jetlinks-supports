@@ -9,6 +9,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.jctools.maps.NonBlockingHashMap;
 import org.jetlinks.core.device.session.DeviceSessionInfo;
 import org.jetlinks.core.device.session.DeviceSessionReadResult;
+import org.jetlinks.core.device.session.DeviceSessionObservationRequest;
 import org.jetlinks.core.device.session.DeviceSessionStatistics;
 import org.jetlinks.core.message.DeviceMessage;
 import org.jetlinks.core.message.MessageType;
@@ -39,6 +40,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 @Slf4j
@@ -92,6 +94,12 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
 
         @ServiceMethod
         Flux<DeviceSessionInfo> deviceSessions(String deviceId);
+
+        /** Old endpoints report unsupported, never a successful empty observation. */
+        @ServiceMethod
+        default Flux<DeviceSessionInfo> deviceObservations(DeviceSessionObservationRequest request) {
+            return Flux.error(new UnsupportedOperationException("device observations unsupported"));
+        }
 
         /** Local statistics only. Missing devices return zero counts; unavailable services fail. */
         @ServiceMethod
@@ -230,6 +238,12 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
         public Mono<DeviceSessionStatistics> deviceStatistics(String deviceId) {
             return doWith(deviceId, AbstractDeviceSessionManager::getLocalDeviceSessionStatistics,
                 Mono.error(() -> new IllegalStateException("session manager unavailable")));
+        }
+
+        @Override
+        public Flux<DeviceSessionInfo> deviceObservations(DeviceSessionObservationRequest request) {
+            return doWith(request, AbstractDeviceSessionManager::getLocalDeviceSessionObservations,
+                Flux.error(() -> new IllegalStateException("session manager unavailable")));
         }
 
         @Override
@@ -476,6 +490,11 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
         }
 
         @Override
+        public Flux<DeviceSessionInfo> deviceObservations(DeviceSessionObservationRequest request) {
+            return service.deviceObservations(request);
+        }
+
+        @Override
         public Mono<DeviceSessionStatistics> deviceStatistics(String deviceId) {
             // New RPC has no best-effort fallback: old/unavailable endpoints must remain failed coverage.
             return service.deviceStatistics(deviceId);
@@ -568,13 +587,25 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
 
     @Override
     public Mono<DeviceSessionReadResult> getDeviceSessionSnapshot(String deviceId) {
+        return readDeviceSessions(deviceId, () -> getLocalDeviceSessionInfo(deviceId),
+            service -> service.deviceSessionsStrict(deviceId));
+    }
+
+    @Override
+    public Mono<DeviceSessionReadResult> getDeviceSessionObservations(DeviceSessionObservationRequest request) {
+        return readDeviceSessions(request.deviceId(), () -> getLocalDeviceSessionObservations(request),
+            service -> service.deviceObservations(request));
+    }
+
+    private Mono<DeviceSessionReadResult> readDeviceSessions(String deviceId,
+        Supplier<Flux<DeviceSessionInfo>> localRead, Function<ErrorHandleService, Flux<DeviceSessionInfo>> remoteRead) {
         if (!StringUtils.hasText(deviceId)) return Mono.empty();
         return Mono.defer(() -> {
             // Freeze the discovered service set per subscription; a later removal must remain a failed read.
             Map<String, ErrorHandleService> remote = new HashMap<>(services);
             String localServer = getCurrentServerId();
             remote.remove(localServer);
-            Mono<SessionRead<DeviceSessionInfo>> local = readSessionNode(localServer, () -> getLocalDeviceSessionInfo(deviceId));
+            Mono<SessionRead<DeviceSessionInfo>> local = readSessionNode(localServer, localRead);
             if (remote.isEmpty()) {
                 return local.map(AbstractDeviceSessionManager::sessionResult);
             }
@@ -583,7 +614,7 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
             List<Mono<SessionRead<DeviceSessionInfo>>> reads = new ArrayList<>(remote.size() + 1);
             reads.add(local);
             remote.forEach((server, service) -> reads.add(readSessionNode(server,
-                () -> service.deviceSessionsStrict(deviceId))));
+                () -> remoteRead.apply(service))));
             return Flux.fromIterable(reads).flatMap(read -> read).collectList()
                 .map(results -> mergeSessionReads(requested, results));
         });

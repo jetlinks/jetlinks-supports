@@ -2,6 +2,7 @@ package org.jetlinks.supports.device.session;
 
 import org.jetlinks.core.device.session.DeviceConnectionInfo;
 import org.jetlinks.core.device.session.DeviceSessionInfo;
+import org.jetlinks.core.device.session.DeviceSessionObservationRequest;
 import org.jetlinks.core.device.session.DeviceSessionStatistics;
 import org.jetlinks.core.rpc.RpcManager;
 import org.jetlinks.core.rpc.RpcService;
@@ -24,6 +25,46 @@ import static org.mockito.Mockito.*;
 
 public class DeviceSessionSnapshotTest {
     @Test
+    public void observationRpcPreservesProjectionAndMarksOldOrPartiallyFailedNodesUnavailable() {
+        try (var fixture = new Fixture()) {
+            var request = new DeviceSessionObservationRequest("device", List.of("parser.inputBytes"), true);
+            when(fixture.remote.deviceObservations(request)).thenReturn(Flux.just(info("two", 0)));
+            var result = fixture.manager.getDeviceSessionObservations(request).block();
+            assertTrue(result.isComplete());
+            assertEquals(1, result.getSessions().size());
+            assertEquals(Set.of("one", "two"), result.getRequestedServerIds());
+            verify(fixture.remote).deviceObservations(request);
+            verify(fixture.remote, never()).deviceSessions(anyString());
+            when(fixture.remote.deviceObservations(request)).thenReturn(Flux.concat(
+                Flux.just(info("two", 1)), Flux.error(new IllegalStateException("failed after output"))));
+            var partial = fixture.manager.getDeviceSessionObservations(request).block();
+            assertFalse(partial.isComplete());
+            assertTrue(partial.getSessions().isEmpty());
+            assertEquals(Set.of("two"), partial.getFailedServerIds());
+            when(fixture.remote.deviceObservations(request)).thenReturn(Flux.error(new UnsupportedOperationException("old node")));
+            assertFalse(fixture.manager.getDeviceSessionObservations(request).block().isComplete());
+        }
+    }
+
+    @Test
+    public void observationCancellationAndContextPropagateToTheOriginalRead() {
+        try (var fixture = new Fixture()) {
+            var request = new DeviceSessionObservationRequest("device", List.of(), false);
+            var cancelled = new AtomicBoolean();
+            var subscribed = new AtomicBoolean();
+            when(fixture.remote.deviceObservations(request)).thenReturn(Flux.deferContextual(context -> {
+                assertEquals("value", context.get("test"));
+                subscribed.set(true);
+                return Flux.<DeviceSessionInfo>never().doOnCancel(() -> cancelled.set(true));
+            }));
+            var pending = fixture.manager.getDeviceSessionObservations(request)
+                .contextWrite(context -> context.put("test", "value")).subscribe();
+            try { assertTrue(subscribed.get()); }
+            finally { pending.dispose(); }
+            assertTrue(cancelled.get());
+        }
+    }
+    @Test
     public void successfulEmptyNodesAreCompleteAndLocalOnlyManagerProvesLocalCoverage() {
         try (var fixture = new Fixture()) {
             var result = fixture.manager.getDeviceSessionSnapshot("device").block();
@@ -35,6 +76,10 @@ public class DeviceSessionSnapshotTest {
         var result = local.getDeviceSessionSnapshot("device").block();
         assertTrue(result.isComplete());
         assertEquals(Set.of("local"), result.getRequestedServerIds());
+        var observed = local.getDeviceSessionObservations(new DeviceSessionObservationRequest("device", List.of(), true)).block();
+        assertTrue(observed.isComplete());
+        assertTrue(observed.getSessions().isEmpty());
+        assertEquals(Set.of("local"), observed.getRequestedServerIds());
         assertNull(local.getDeviceSessionSnapshot(" ").block());
     }
 
