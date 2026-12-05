@@ -78,6 +78,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     }
 
     private final Map<String, Cache> caches;
+    private volatile boolean localCacheDisabled;
     final String id;
     private final EventBusStorageManager manager;
 
@@ -112,6 +113,12 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
     boolean isEmpty() {
         return caches.isEmpty();
+    }
+
+    void disableLocalCache() {
+        // 已脱离 manager 的 Storage 仍可能被调用方持有，但不再接收集群失效通知。
+        localCacheDisabled = true;
+        caches.clear();
     }
 
     int localEntryCount() {
@@ -157,11 +164,18 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     }
 
     private Cache getOrCreateCache(String key) {
+        if (localCacheDisabled) {
+            return createCache(key);
+        }
         Cache cache = caches.get(key);
         if (cache != null) {
             return cache;
         }
-        return caches.computeIfAbsent(key, this::createCache);
+        cache = caches.computeIfAbsent(key, this::createCache);
+        if (localCacheDisabled) {
+            caches.remove(key, cache);
+        }
+        return cache;
     }
 
     @Override
