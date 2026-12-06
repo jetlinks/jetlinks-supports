@@ -6,6 +6,8 @@ import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.jctools.maps.NonBlockingHashMap;
 import org.jetlinks.core.device.DeviceOperator;
+import org.jetlinks.core.device.session.DeviceConnectionObservationRequest;
+import org.jetlinks.core.device.session.DeviceConnectionObservations;
 import org.jetlinks.core.device.session.DeviceSessionEvent;
 import org.jetlinks.core.device.session.DeviceSessionInfo;
 import org.jetlinks.core.device.session.DeviceSessionObservationRequest;
@@ -14,6 +16,9 @@ import org.jetlinks.core.device.session.DeviceSessionStatistics;
 import org.jetlinks.core.device.session.DeviceSessionManager;
 import org.jetlinks.core.server.session.ChildrenDeviceSession;
 import org.jetlinks.core.server.session.DeviceSession;
+import org.jetlinks.core.server.ClientConnection;
+import org.jetlinks.core.server.session.ClientConnectionSession;
+import org.jetlinks.core.monitor.metrics.MetricSnapshot;
 import org.jetlinks.core.trace.DeviceTracer;
 import org.jetlinks.core.trace.MonoTracer;
 import org.jetlinks.core.utils.Reactors;
@@ -37,6 +42,10 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeoutException;
@@ -313,6 +322,63 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         if (!StringUtils.hasText(request.deviceId())) return Mono.empty();
         return readSessionNode(getCurrentServerId(), () -> getLocalDeviceSessionObservations(request))
             .map(AbstractDeviceSessionManager::sessionResult);
+    }
+
+    @Override
+    public Mono<DeviceConnectionObservations> getDeviceConnectionObservations(DeviceConnectionObservationRequest request) {
+        return Mono.defer(() -> {
+            request.validate();
+            return readSessionNode(getCurrentServerId(), () -> getLocalDeviceConnectionObservations(request))
+                .map(read -> mergeConnectionReads(request, Set.of(read.serverId()), List.of(read)));
+        });
+    }
+
+    /** 只访问已加载会话；采样去重限定在本批，不经getSession触发加载或生成连接展示明细。 */
+    protected Mono<DeviceConnectionObservations> getLocalDeviceConnectionObservations(DeviceConnectionObservationRequest request) {
+        return Mono.fromSupplier(() -> {
+            request.validate();
+            String server = getCurrentServerId();
+            Map<String, List<DeviceConnectionObservations.Connection>> result = new LinkedHashMap<>();
+            Map<ClientConnection, MetricSnapshot> sampled = new IdentityHashMap<>();
+            for (String id : request.deviceIds()) {
+                DeviceSessionRef ref = localSessions.get(id);
+                DeviceSession session = ref == null ? null : ref.loaded;
+                var connections = new ArrayList<DeviceConnectionObservations.Connection>();
+                if (session != null && session.isAlive() && session.isWrapFrom(ClientConnectionSession.class)) {
+                    for (ClientConnection connection : session.unwrap(ClientConnectionSession.class).getConnections()) {
+                        if (!sampled.containsKey(connection)) {
+                            var observation = connection.observation();
+                            sampled.put(connection, observation == null ? null
+                                : observation.sample(connection.id(), request.properties(), request.metadata()));
+                        }
+                        var snapshot = sampled.get(connection);
+                        if (snapshot != null) connections.add(new DeviceConnectionObservations.Connection(server, connection.id(), snapshot));
+                    }
+                }
+                result.put(id, connections);
+            }
+            return new DeviceConnectionObservations(result, Set.of(server), Set.of());
+        });
+    }
+
+    protected static DeviceConnectionObservations mergeConnectionReads(DeviceConnectionObservationRequest request,
+        Set<String> requested, List<SessionRead<DeviceConnectionObservations>> reads) {
+        Map<String, List<DeviceConnectionObservations.Connection>> connections = new LinkedHashMap<>();
+        request.deviceIds().forEach(id -> connections.putIfAbsent(id, new ArrayList<>()));
+        Set<String> failed = new HashSet<>();
+        Set<String> incomplete = new HashSet<>();
+        for (var read : reads) {
+            var value = read.value();
+            if (read.failed() || value == null || value.getRequestedServerIds().isEmpty() || !value.getFailedServerIds().isEmpty()) {
+                failed.add(read.serverId());
+                continue;
+            }
+            connections.forEach((id, values) -> {
+                if (value.isComplete(id)) values.addAll(value.getConnections().get(id));
+                else incomplete.add(id);
+            });
+        }
+        return new DeviceConnectionObservations(connections, requested, failed, incomplete);
     }
 
     /** Read only the requested local session; no registry scan or connection identity DTOs. */
