@@ -5,6 +5,7 @@ import org.jetlinks.core.device.session.DeviceSessionObservationBatchRequest;
 import org.jetlinks.core.device.session.DeviceSessionObservations;
 import org.jetlinks.core.monitor.metrics.ObjectMetrics;
 import org.jetlinks.core.server.ClientConnection;
+import org.jetlinks.core.server.ConnectionMetrics;
 import org.jetlinks.core.server.session.ClientConnectionSession;
 import org.jetlinks.core.server.session.DeviceSession;
 import org.junit.Test;
@@ -140,6 +141,95 @@ public class DeviceSessionObservationBatchTest {
             verify(physical, times(1)).getConnections();
             verify(fixed, times(1)).getReadBytes();
         } finally { manager.shutdown(); }
+    }
+
+    @Test
+    public void fixedOnlyReadDoesNotNeedParserAndSharesTheExactEvidenceAcrossDevices() {
+        var manager = new LoadedSessions();
+        var source = mock(ConnectionMetrics.class);
+        when(source.instanceId()).thenReturn("fixed-owner");
+        when(source.getReadBytes()).thenReturn(Long.MAX_VALUE);
+        when(source.getWrittenBytes()).thenReturn(Long.MAX_VALUE - 1);
+        when(source.getTotalMessages()).thenReturn(Long.MAX_VALUE - 2);
+        var connection = mock(ClientConnection.class);
+        when(connection.id()).thenReturn("connection");
+        when(connection.metrics()).thenReturn(source);
+        var session = connected(connection);
+        manager.loaded("one", session); manager.loaded("two", session);
+        long before = System.currentTimeMillis();
+        try {
+            var result = manager.getDeviceSessionObservations(new DeviceSessionObservationBatchRequest(List.of("one", "two"),
+                List.of("statistics.metrics.readBytes", "connections.metrics.readBytes", "connections.metrics.writeBytes",
+                    "connections.metrics.totalMessages"), false)).block();
+            var first = result.getSessions().get("one").get(0).connections().get(0);
+            assertSame(first, result.getSessions().get("two").get(0).connections().get(0));
+            assertEquals("fixed-owner", first.instanceId());
+            assertTrue(first.sampledAt() >= before && first.sampledAt() <= System.currentTimeMillis());
+            assertNull(first.observation());
+            assertTrue(first.metrics().isAvailable());
+            assertEquals(Long.MAX_VALUE, first.metrics().getReadBytes());
+            assertEquals(Long.MAX_VALUE - 1, first.metrics().getWriteBytes());
+            assertEquals(Long.MAX_VALUE - 2, first.metrics().getTotalMessages());
+            assertEquals(first.metrics().getReadBytes(), result.statistics("one").getMetrics().getReadBytes());
+            verify(connection, times(1)).metrics();
+            verify(connection, never()).observation();
+            verify(connection, never()).address();
+            verify(source, times(1)).getReadBytes();
+            verify(source, times(1)).getWrittenBytes();
+            verify(source, times(1)).getTotalMessages();
+            verify(source, never()).toInfo();
+        } finally { manager.shutdown(); }
+    }
+
+    @Test
+    public void unsupportedCountersIdentityAndFailedReadsStayUnknown() {
+        var manager = new LoadedSessions();
+        var connection = mock(ClientConnection.class);
+        when(connection.id()).thenReturn("connection");
+        manager.loaded("one", connected(connection));
+        var request = new DeviceSessionObservationBatchRequest(List.of("one"), List.of("connections.metrics.readBytes"), false);
+        try {
+            var missing = manager.getDeviceSessionObservations(request).block().getSessions().get("one").get(0).connections().get(0);
+            assertNull(missing.metrics()); assertNull(missing.instanceId()); assertNull(missing.sampledAt());
+            var source = mock(ConnectionMetrics.class);
+            when(source.getReadBytes()).thenReturn(17L);
+            when(connection.metrics()).thenReturn(source);
+            var legacy = manager.getDeviceSessionObservations(request).block().getSessions().get("one").get(0).connections().get(0);
+            assertTrue(legacy.metrics().isAvailable());
+            assertEquals(17L, legacy.metrics().getReadBytes());
+            assertNull(legacy.instanceId());
+            when(source.getReadBytes()).thenThrow(new IllegalStateException("read failed"));
+            var failed = manager.getDeviceSessionObservations(request).block().getSessions().get("one").get(0).connections().get(0);
+            assertFalse(failed.metrics().isAvailable());
+        } finally { manager.shutdown(); }
+    }
+
+    @Test
+    public void replacingAConnectionWithTheSameRouteDoesNotReuseTheFixedCounterIdentity() {
+        var manager = new LoadedSessions();
+        var request = new DeviceSessionObservationBatchRequest(List.of("one"), List.of("connections.metrics.readBytes"), false);
+        try {
+            for (var identity : List.of("first", "replacement")) {
+                var source = mock(ConnectionMetrics.class);
+                when(source.instanceId()).thenReturn(identity);
+                var connection = mock(ClientConnection.class);
+                when(connection.id()).thenReturn("same-route");
+                when(connection.metrics()).thenReturn(source);
+                manager.loaded("one", connected(connection));
+                var result = manager.getDeviceSessionObservations(request).block().getSessions().get("one").get(0).connections().get(0);
+                assertEquals("same-route", result.connectionId());
+                assertEquals(identity, result.instanceId());
+            }
+        } finally { manager.shutdown(); }
+    }
+
+    private static DeviceSession connected(ClientConnection connection) {
+        var physical = mock(ClientConnectionSession.class);
+        doReturn(List.of(connection)).when(physical).getConnections();
+        var session = mock(DeviceSession.class);
+        when(session.isWrapFrom(ClientConnectionSession.class)).thenReturn(true);
+        when(session.unwrap(ClientConnectionSession.class)).thenReturn(physical);
+        return session;
     }
 
     private static final class LoadedSessions extends LocalDeviceSessionManager {
