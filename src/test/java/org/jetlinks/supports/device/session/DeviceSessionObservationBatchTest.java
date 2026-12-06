@@ -20,6 +20,16 @@ public class DeviceSessionObservationBatchTest {
     public interface TransportMetrics { @Counter long getBytes(); }
 
     @Test
+    public void nodeReadStillValidatesPayloadsWhoseDecoderBypassedTheConstructor() {
+        var manager = new LoadedSessions();
+        var request = mock(DeviceSessionObservationBatchRequest.class, CALLS_REAL_METHODS);
+        try {
+            reactor.test.StepVerifier.create(manager.getLocalDeviceSessionObservations(request))
+                .expectError(IllegalArgumentException.class).verify();
+        } finally { manager.shutdown(); }
+    }
+
+    @Test
     public void localBatchUsesLoadedSessionsAndSamplesASharedConnectionOnceWithoutDetails() {
         var getters = new AtomicInteger();
         var view = new ObjectMetrics<>(TransportMetrics.class, () -> { getters.incrementAndGet(); return Long.MAX_VALUE; });

@@ -326,11 +326,8 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
 
     @Override
     public Mono<DeviceSessionObservations> getDeviceSessionObservations(DeviceSessionObservationBatchRequest request) {
-        return Mono.defer(() -> {
-            request.validate();
-            return readSessionNode(getCurrentServerId(), () -> getLocalDeviceSessionObservations(request))
-                .map(read -> mergeSessionObservationReads(request, Set.of(read.serverId()), List.of(read)));
-        });
+        return readSessionNode(getCurrentServerId(), () -> getLocalDeviceSessionObservations(request))
+            .map(read -> mergeSessionObservationReads(request, Set.of(read.serverId()), List.of(read)));
     }
 
     /** 同次读取会话与连接；投影决定是否枚举连接、读取固定统计或采样子观测。 */
@@ -339,8 +336,6 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             request.validate();
             String server = getCurrentServerId();
             Map<String, List<DeviceSessionObservations.Session>> result = new LinkedHashMap<>();
-            Map<ClientConnection, MetricSnapshot> sampled = new IdentityHashMap<>();
-            Map<ClientConnection, org.jetlinks.core.server.ConnectionMetricsInfo> fixed = new IdentityHashMap<>();
             var statistics = request.statistics();
             var projection = request.connections();
             boolean readStatistics = request.includes("statistics");
@@ -351,11 +346,14 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 : statistics.stream().filter(id -> id.startsWith("metrics.")).map(id -> id.substring("metrics.".length())).toList();
             boolean enumerate = readConnections || readFixed || readStatistics
                 && (statistics == null || statistics.contains("connectionCount"));
+            Map<ClientConnection, MetricSnapshot> sampled = readConnections ? new IdentityHashMap<>() : Map.of();
+            Map<ClientConnection, org.jetlinks.core.server.ConnectionMetricsInfo> fixed = readFixed ? new IdentityHashMap<>() : Map.of();
             for (String id : request.deviceIds()) {
                 DeviceSessionRef ref = localSessions.get(id);
                 DeviceSession session = ref == null ? null : ref.loaded;
                 if (session == null) { result.put(id, List.of()); continue; }
-                var connections = new ArrayList<DeviceSessionObservations.Connection>();
+                var connections = readConnections ? new ArrayList<DeviceSessionObservations.Connection>()
+                    : List.<DeviceSessionObservations.Connection>of();
                 var physical = enumerate && session.isWrapFrom(ClientConnectionSession.class)
                     ? List.copyOf(session.unwrap(ClientConnectionSession.class).getConnections()) : List.<ClientConnection>of();
                 for (ClientConnection connection : physical) {

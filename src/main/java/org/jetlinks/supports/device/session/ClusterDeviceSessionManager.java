@@ -620,12 +620,9 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
 
     @Override
     public Mono<DeviceSessionObservations> getDeviceSessionObservations(DeviceSessionObservationBatchRequest request) {
-        return Mono.defer(() -> {
-            request.validate();
-            return readSessionNodes(() -> getLocalDeviceSessionObservations(request),
-                service -> service.sessionObservations(request),
-                (requested, reads) -> mergeSessionObservationReads(request, requested, reads));
-        });
+        return readSessionNodes(() -> getLocalDeviceSessionObservations(request),
+            service -> service.sessionObservations(request),
+            (requested, reads) -> mergeSessionObservationReads(request, requested, reads));
     }
 
     private <T, R> Mono<R> readSessionNodes(Supplier<? extends Publisher<T>> localRead,
