@@ -1,0 +1,142 @@
+package org.jetlinks.supports.device.session;
+
+import org.jetlinks.core.annotation.metric.Counter;
+import org.jetlinks.core.device.session.DeviceSessionObservationBatchRequest;
+import org.jetlinks.core.device.session.DeviceSessionObservations;
+import org.jetlinks.core.monitor.metrics.ObjectMetrics;
+import org.jetlinks.core.server.ClientConnection;
+import org.jetlinks.core.server.session.ClientConnectionSession;
+import org.jetlinks.core.server.session.DeviceSession;
+import org.junit.Test;
+import reactor.core.publisher.Mono;
+
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.Assert.*;
+import static org.mockito.Mockito.*;
+
+public class DeviceSessionObservationBatchTest {
+    public interface TransportMetrics { @Counter long getBytes(); }
+
+    @Test
+    public void localBatchUsesLoadedSessionsAndSamplesASharedConnectionOnceWithoutDetails() {
+        var getters = new AtomicInteger();
+        var view = new ObjectMetrics<>(TransportMetrics.class, () -> { getters.incrementAndGet(); return Long.MAX_VALUE; });
+        var connection = mock(ClientConnection.class);
+        when(connection.id()).thenReturn("connection");
+        doReturn(view).when(connection).observation();
+        var connections = mock(ClientConnectionSession.class);
+        doReturn(List.of(connection)).when(connections).getConnections();
+        var session = mock(DeviceSession.class);
+        when(session.isAlive()).thenReturn(true);
+        when(session.isWrapFrom(ClientConnectionSession.class)).thenReturn(true);
+        when(session.unwrap(ClientConnectionSession.class)).thenReturn(connections);
+        var manager = new LoadedSessions();
+        manager.loaded("one", session); manager.loaded("two", session);
+        try {
+            var request = new DeviceSessionObservationBatchRequest(List.of("one", "two", "offline"), List.of("connections.bytes"), false);
+            var result = manager.getDeviceSessionObservations(request).block();
+            assertTrue(result.isComplete());
+            assertEquals(1, getters.get());
+            var first = result.getSessions().get("one").get(0).connections().get(0).observation();
+            assertSame(first, result.getSessions().get("two").get(0).connections().get(0).observation());
+            assertEquals(Long.MAX_VALUE, first.values().get("bytes").value());
+            assertNull(first.metadata());
+            assertTrue(result.getSessions().get("offline").isEmpty());
+            verify(connection, never()).address(); verify(connection, never()).metrics();
+            verify(session, never()).getClientAddress();
+            var identity = manager.getDeviceSessionObservations(new DeviceSessionObservationBatchRequest(List.of("one"), List.of(), true)).block();
+            assertEquals(1, getters.get());
+            assertTrue(identity.getSessions().get("one").get(0).connections().isEmpty());
+        } finally { view.dispose(); manager.shutdown(); }
+    }
+
+    @Test
+    public void aPendingSessionLoaderIsNotSubscribedByAnObservation() {
+        var loads = new AtomicInteger();
+        var manager = new LoadedSessions();
+        manager.pending("pending", Mono.defer(() -> { loads.incrementAndGet(); return Mono.empty(); }));
+        try {
+            var result = manager.getDeviceSessionObservations(new DeviceSessionObservationBatchRequest(
+                List.of("pending", "absent"), null, false)).block();
+            assertTrue(result.isComplete());
+            assertTrue(result.getSessions().get("pending").isEmpty());
+            assertEquals(0, loads.get());
+        } finally { manager.shutdown(); }
+    }
+
+
+    @Test
+    public void sessionOnlySkipsConnectionsAndMixedReadReusesBothKindsOfConnectionFacts() {
+        var manager = new LoadedSessions();
+        var connection = mock(ClientConnection.class);
+        when(connection.id()).thenReturn("connection");
+        var fixed = mock(org.jetlinks.core.server.ConnectionMetrics.class);
+        when(connection.metrics()).thenReturn(fixed);
+        when(fixed.getReadBytes()).thenReturn(Long.MAX_VALUE);
+        var reads = new AtomicInteger();
+        var view = new ObjectMetrics<>(TransportMetrics.class, () -> { reads.incrementAndGet(); return 7L; });
+        doReturn(view).when(connection).observation();
+        var physical = mock(ClientConnectionSession.class);
+        doReturn(List.of(connection)).when(physical).getConnections();
+        var session = mock(DeviceSession.class);
+        when(session.getId()).thenReturn("session");
+        when(session.isAlive()).thenReturn(true);
+        when(session.connectTime()).thenReturn(123L);
+        when(session.isWrapFrom(ClientConnectionSession.class)).thenReturn(true);
+        when(session.unwrap(ClientConnectionSession.class)).thenReturn(physical);
+        manager.loaded("one", session); manager.loaded("two", session);
+        try {
+            var time = manager.getDeviceSessionObservations(new DeviceSessionObservationBatchRequest(List.of("one"),
+                List.of("statistics.sessionConnectTime"), false)).block();
+            assertEquals(123L, time.statistics("one").getSessionConnectTime());
+            verify(physical, never()).getConnections();
+            verify(session, never()).lastPingTime();
+            verify(connection, never()).observation();
+            verify(connection, never()).metrics();
+            var mixed = manager.getDeviceSessionObservations(new DeviceSessionObservationBatchRequest(List.of("one", "two"),
+                List.of("statistics.metrics.readBytes", "connections.bytes"), false)).block();
+            assertEquals(Long.MAX_VALUE, mixed.statistics("one").getMetrics().getReadBytes());
+            assertEquals(Long.MAX_VALUE, mixed.statistics("two").getMetrics().getReadBytes());
+            assertEquals(1, reads.get());
+            verify(fixed, times(1)).getReadBytes();
+            verify(fixed, never()).getWrittenBytes();
+            verify(fixed, never()).toInfo();
+        } finally { view.dispose(); manager.shutdown(); }
+    }
+
+    @Test
+    public void connectionMembershipStaysConsistentWhenASamplingGetterDisconnects() {
+        var manager = new LoadedSessions();
+        var members = new java.util.concurrent.CopyOnWriteArrayList<ClientConnection>();
+        var connection = mock(ClientConnection.class);
+        members.add(connection);
+        var fixed = mock(org.jetlinks.core.server.ConnectionMetrics.class);
+        when(connection.metrics()).thenReturn(fixed);
+        when(fixed.getReadBytes()).thenAnswer(call -> { members.clear(); return 17L; });
+        var physical = mock(ClientConnectionSession.class);
+        doReturn(members).when(physical).getConnections();
+        var session = mock(DeviceSession.class);
+        when(session.isWrapFrom(ClientConnectionSession.class)).thenReturn(true);
+        when(session.unwrap(ClientConnectionSession.class)).thenReturn(physical);
+        manager.loaded("one", session);
+        try {
+            var read = manager.getDeviceSessionObservations(new DeviceSessionObservationBatchRequest(List.of("one"),
+                List.of("statistics.connectionCount", "statistics.metrics.readBytes"), false)).block();
+            assertTrue(members.isEmpty());
+            assertEquals(Long.valueOf(1), read.statistics("one").getConnectionCount());
+            assertEquals(17L, read.statistics("one").getMetrics().getReadBytes());
+            verify(physical, times(1)).getConnections();
+            verify(fixed, times(1)).getReadBytes();
+        } finally { manager.shutdown(); }
+    }
+
+    private static final class LoadedSessions extends LocalDeviceSessionManager {
+        void loaded(String id, DeviceSession session) { localSessions.put(id, newDeviceSessionRef(id, this, session)); }
+        void pending(String id, Mono<DeviceSession> loader) { localSessions.put(id, newDeviceSessionRef(id, this, loader)); }
+        @Override public Mono<DeviceSession> getSession(String id, boolean unregisterWhenNotAlive) {
+            return Mono.error(new AssertionError("observations must read only the loaded index"));
+        }
+    }
+}

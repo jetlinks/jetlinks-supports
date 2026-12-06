@@ -7,8 +7,8 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.jctools.maps.NonBlockingHashMap;
-import org.jetlinks.core.device.session.DeviceConnectionObservationRequest;
-import org.jetlinks.core.device.session.DeviceConnectionObservations;
+import org.jetlinks.core.device.session.DeviceSessionObservationBatchRequest;
+import org.jetlinks.core.device.session.DeviceSessionObservations;
 import org.jetlinks.core.device.session.DeviceSessionInfo;
 import org.jetlinks.core.device.session.DeviceSessionReadResult;
 import org.jetlinks.core.device.session.DeviceSessionObservationRequest;
@@ -105,8 +105,8 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
         }
 
         @ServiceMethod
-        default Mono<DeviceConnectionObservations> connectionObservations(DeviceConnectionObservationRequest request) {
-            return Mono.error(new UnsupportedOperationException("connection observations unsupported"));
+        default Mono<DeviceSessionObservations> sessionObservations(DeviceSessionObservationBatchRequest request) {
+            return Mono.error(new UnsupportedOperationException("session observations unsupported"));
         }
 
         /** Local statistics only. Missing devices return zero counts; unavailable services fail. */
@@ -255,8 +255,8 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
         }
 
         @Override
-        public Mono<DeviceConnectionObservations> connectionObservations(DeviceConnectionObservationRequest request) {
-            return doWith(request, AbstractDeviceSessionManager::getLocalDeviceConnectionObservations,
+        public Mono<DeviceSessionObservations> sessionObservations(DeviceSessionObservationBatchRequest request) {
+            return doWith(request, AbstractDeviceSessionManager::getLocalDeviceSessionObservations,
                 Mono.error(() -> new IllegalStateException("session manager unavailable")));
         }
 
@@ -509,8 +509,8 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
         }
 
         @Override
-        public Mono<DeviceConnectionObservations> connectionObservations(DeviceConnectionObservationRequest request) {
-            return service.connectionObservations(request);
+        public Mono<DeviceSessionObservations> sessionObservations(DeviceSessionObservationBatchRequest request) {
+            return service.sessionObservations(request);
         }
 
         @Override
@@ -619,12 +619,12 @@ public class ClusterDeviceSessionManager extends AbstractDeviceSessionManager {
     }
 
     @Override
-    public Mono<DeviceConnectionObservations> getDeviceConnectionObservations(DeviceConnectionObservationRequest request) {
+    public Mono<DeviceSessionObservations> getDeviceSessionObservations(DeviceSessionObservationBatchRequest request) {
         return Mono.defer(() -> {
             request.validate();
-            return readSessionNodes(() -> getLocalDeviceConnectionObservations(request),
-                service -> service.connectionObservations(request),
-                (requested, reads) -> mergeConnectionReads(request, requested, reads));
+            return readSessionNodes(() -> getLocalDeviceSessionObservations(request),
+                service -> service.sessionObservations(request),
+                (requested, reads) -> mergeSessionObservationReads(request, requested, reads));
         });
     }
 

@@ -1,8 +1,8 @@
 package org.jetlinks.supports.device.session;
 
 import org.jetlinks.core.device.session.DeviceConnectionInfo;
-import org.jetlinks.core.device.session.DeviceConnectionObservationRequest;
-import org.jetlinks.core.device.session.DeviceConnectionObservations;
+import org.jetlinks.core.device.session.DeviceSessionObservationBatchRequest;
+import org.jetlinks.core.device.session.DeviceSessionObservations;
 import org.jetlinks.core.monitor.metrics.MetricSnapshot;
 import org.jetlinks.core.device.session.DeviceSessionInfo;
 import org.jetlinks.core.device.session.DeviceSessionObservationRequest;
@@ -30,30 +30,30 @@ public class DeviceSessionSnapshotTest {
     @Test
     public void batchConnectionCoverageIsPerDeviceAndFailedNodesContributeNoPartialValues() {
         try (var fixture = new Fixture()) {
-            var request = new DeviceConnectionObservationRequest(List.of("healthy", "unknown"), List.of("bytes"), false);
+            var request = new DeviceSessionObservationBatchRequest(List.of("healthy", "unknown"), List.of("connections.bytes"), false);
             var snapshot = new MetricSnapshot("connection", "instance", 123,
                 java.util.Map.of("bytes", new MetricSnapshot.Value(true, Long.MAX_VALUE)));
-            var remote = new DeviceConnectionObservations(java.util.Map.of("healthy", List.of(
-                new DeviceConnectionObservations.Connection("two", "connection", snapshot)), "unknown", List.of()),
+            var remote = new DeviceSessionObservations(java.util.Map.of("healthy", List.of(
+                new DeviceSessionObservations.Session("session", "two", true, null, List.of(new DeviceSessionObservations.Connection("two", "connection", snapshot)))), "unknown", List.of()),
                 Set.of("two"), Set.of(), Set.of("unknown"));
-            when(fixture.remote.connectionObservations(request)).thenReturn(Mono.just(remote));
-            var result = fixture.manager.getDeviceConnectionObservations(request).block();
+            when(fixture.remote.sessionObservations(request)).thenReturn(Mono.just(remote));
+            var result = fixture.manager.getDeviceSessionObservations(request).block();
             assertFalse(result.isComplete());
             assertTrue(result.isComplete("healthy"));
             assertFalse(result.isComplete("unknown"));
             assertEquals(Set.of("one", "two"), result.getRequestedServerIds());
-            assertEquals(Long.MAX_VALUE, result.getConnections().get("healthy").get(0).observation().values().get("bytes").value());
-            verify(fixture.remote).connectionObservations(request);
+            assertEquals(Long.MAX_VALUE, result.getSessions().get("healthy").get(0).connections().get(0).observation().values().get("bytes").value());
+            verify(fixture.remote).sessionObservations(request);
             verify(fixture.remote, never()).deviceObservations(any());
             verify(fixture.remote, never()).deviceSessions(anyString());
-            for (Mono<DeviceConnectionObservations> failed : List.of(Mono.<DeviceConnectionObservations>empty(),
-                Mono.<DeviceConnectionObservations>error(new UnsupportedOperationException("old node")),
+            for (Mono<DeviceSessionObservations> failed : List.of(Mono.<DeviceSessionObservations>empty(),
+                Mono.<DeviceSessionObservations>error(new UnsupportedOperationException("old node")),
                 Mono.fromDirect(Flux.concat(Flux.just(remote), Flux.error(new IllegalStateException("failed after item")))))) {
-                when(fixture.remote.connectionObservations(request)).thenReturn(failed);
-                var failure = fixture.manager.getDeviceConnectionObservations(request).block();
+                when(fixture.remote.sessionObservations(request)).thenReturn(failed);
+                var failure = fixture.manager.getDeviceSessionObservations(request).block();
                 assertFalse(failure.isComplete("healthy"));
                 assertEquals(Set.of("two"), failure.getFailedServerIds());
-                assertTrue(failure.getConnections().get("healthy").isEmpty());
+                assertTrue(failure.getSessions().get("healthy").isEmpty());
             }
         }
     }
@@ -61,25 +61,25 @@ public class DeviceSessionSnapshotTest {
     @Test
     public void batchConnectionReadsPreserveContextCancellationAndTheDiscoveredServiceSet() {
         try (var fixture = new Fixture()) {
-            var request = new DeviceConnectionObservationRequest(List.of("device"), List.of(), true);
+            var request = new DeviceSessionObservationBatchRequest(List.of("device"), List.of(), true);
             var cancelled = new AtomicBoolean();
             var subscribed = new AtomicBoolean();
-            when(fixture.remote.connectionObservations(request)).thenReturn(Mono.deferContextual(context -> {
+            when(fixture.remote.sessionObservations(request)).thenReturn(Mono.deferContextual(context -> {
                 assertEquals("value", context.get("test")); subscribed.set(true);
-                return Mono.<DeviceConnectionObservations>never().doOnCancel(() -> cancelled.set(true));
+                return Mono.<DeviceSessionObservations>never().doOnCancel(() -> cancelled.set(true));
             }));
-            var pending = fixture.manager.getDeviceConnectionObservations(request).contextWrite(context -> context.put("test", "value")).subscribe();
+            var pending = fixture.manager.getDeviceSessionObservations(request).contextWrite(context -> context.put("test", "value")).subscribe();
             try { assertTrue(subscribed.get()); }
             finally { pending.dispose(); }
             assertTrue(cancelled.get());
-            when(fixture.remote.connectionObservations(request)).thenReturn(Mono.defer(() -> {
+            when(fixture.remote.sessionObservations(request)).thenReturn(Mono.defer(() -> {
                 fixture.events.tryEmitNext(new ServiceEvent("sessions", "sessions", "two", ServiceEvent.Type.removed));
                 return Mono.error(new IllegalStateException("removed during read"));
             }));
-            var first = fixture.manager.getDeviceConnectionObservations(request).block();
+            var first = fixture.manager.getDeviceSessionObservations(request).block();
             assertEquals(Set.of("one", "two"), first.getRequestedServerIds());
             assertEquals(Set.of("two"), first.getFailedServerIds());
-            var second = fixture.manager.getDeviceConnectionObservations(request).block();
+            var second = fixture.manager.getDeviceSessionObservations(request).block();
             assertEquals(Set.of("one"), second.getRequestedServerIds());
             assertTrue(second.isComplete("device"));
         }
