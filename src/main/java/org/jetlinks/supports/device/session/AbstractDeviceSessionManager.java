@@ -17,8 +17,9 @@ import org.jetlinks.core.device.session.DeviceSessionManager;
 import org.jetlinks.core.server.session.ChildrenDeviceSession;
 import org.jetlinks.core.server.session.DeviceSession;
 import org.jetlinks.core.server.ClientConnection;
+import org.jetlinks.core.server.ConnectionMetrics;
+import org.jetlinks.core.server.ConnectionMetricsInfo;
 import org.jetlinks.core.server.session.ClientConnectionSession;
-import org.jetlinks.core.monitor.metrics.MetricSnapshot;
 import org.jetlinks.core.trace.DeviceTracer;
 import org.jetlinks.core.trace.MonoTracer;
 import org.jetlinks.core.utils.Reactors;
@@ -45,6 +46,7 @@ import java.util.Set;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.HashSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -340,14 +342,25 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             var projection = request.connections();
             boolean readStatistics = request.includes("statistics");
             boolean readConnections = request.includes("connections");
-            boolean readFixed = readStatistics && (statistics == null || statistics.stream()
+            boolean readSessionFixed = readStatistics && (statistics == null || statistics.stream()
                 .anyMatch(id -> id.equals("metrics") || id.startsWith("metrics.")));
-            List<String> fixedProperties = statistics == null || statistics.contains("metrics") ? null
-                : statistics.stream().filter(id -> id.startsWith("metrics.")).map(id -> id.substring("metrics.".length())).toList();
+            boolean readConnectionFixed = readConnections && request.includes("connections.metrics");
+            boolean readFixed = readSessionFixed || readConnectionFixed;
+            boolean readObservation = readConnections && (projection == null || projection.stream()
+                .anyMatch(id -> !id.equals("metrics") && !id.startsWith("metrics.")));
+            List<String> fixedProperties = null;
+            if (readFixed && !(readSessionFixed && (statistics == null || statistics.contains("metrics")))
+                && !(readConnectionFixed && request.connectionMetrics() == null)) {
+                var selected = new LinkedHashSet<String>();
+                if (readSessionFixed) statistics.stream().filter(id -> id.startsWith("metrics."))
+                    .map(id -> id.substring("metrics.".length())).forEach(selected::add);
+                if (readConnectionFixed) selected.addAll(request.connectionMetrics());
+                fixedProperties = List.copyOf(selected);
+            }
             boolean enumerate = readConnections || readFixed || readStatistics
                 && (statistics == null || statistics.contains("connectionCount"));
-            Map<ClientConnection, MetricSnapshot> sampled = readConnections ? new IdentityHashMap<>() : Map.of();
-            Map<ClientConnection, org.jetlinks.core.server.ConnectionMetricsInfo> fixed = readFixed ? new IdentityHashMap<>() : Map.of();
+            Map<ClientConnection, DeviceSessionObservations.Connection> sampled = readConnections ? new IdentityHashMap<>() : Map.of();
+            Map<ClientConnection, ConnectionMetricsInfo> fixed = readFixed ? new IdentityHashMap<>() : Map.of();
             for (String id : request.deviceIds()) {
                 DeviceSessionRef ref = localSessions.get(id);
                 DeviceSession session = ref == null ? null : ref.loaded;
@@ -357,16 +370,24 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 var physical = enumerate && session.isWrapFrom(ClientConnectionSession.class)
                     ? List.copyOf(session.unwrap(ClientConnectionSession.class).getConnections()) : List.<ClientConnection>of();
                 for (ClientConnection connection : physical) {
-                    if (readFixed && !fixed.containsKey(connection)) fixed.put(connection,
-                        org.jetlinks.core.server.ConnectionMetricsInfo.capture(connection.metrics(), fixedProperties));
+                    ConnectionMetrics source = null;
+                    Long sampledAt = null;
+                    if (readFixed && !fixed.containsKey(connection)) {
+                        source = connection.metrics();
+                        if (readConnectionFixed && source != null) sampledAt = System.currentTimeMillis();
+                        fixed.put(connection, ConnectionMetricsInfo.capture(source, fixedProperties));
+                    }
                     if (readConnections) {
                         if (!sampled.containsKey(connection)) {
-                            var observation = connection.observation();
-                            sampled.put(connection, observation == null ? null
-                                : observation.sample(connection.id(), projection, request.metadata()));
+                            var view = readObservation ? connection.observation() : null;
+                            var observation = view == null ? null : view.sample(connection.id(), projection, request.metadata());
+                            sampled.put(connection, observation == null && !readConnectionFixed ? null
+                                : new DeviceSessionObservations.Connection(server, connection.id(), observation,
+                                    readConnectionFixed ? fixed.get(connection) : null,
+                                    readConnectionFixed && source != null ? source.instanceId() : null, sampledAt));
                         }
                         var snapshot = sampled.get(connection);
-                        if (snapshot != null) connections.add(new DeviceSessionObservations.Connection(server, connection.id(), snapshot));
+                        if (snapshot != null) connections.add(snapshot);
                     }
                 }
                 var facts = readStatistics ? DeviceSessionStatistics.of(session, statistics, physical, fixed::get) : null;
