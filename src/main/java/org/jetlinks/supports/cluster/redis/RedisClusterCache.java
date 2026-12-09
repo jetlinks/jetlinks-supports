@@ -77,7 +77,7 @@ public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
     }
 
     @Override
-    public boolean supportsCompareAndSet() {
+    public boolean supportsAtomicStateLifecycle() {
         return redis != null;
     }
 

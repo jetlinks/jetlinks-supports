@@ -133,10 +133,11 @@ public class DeviceSessionShutdownTest {
         }
 
         void shutdownConnection(DeviceSession session) {
+            var owner = localSessions.get(session.getDeviceId()).owner(session);
             shutdown();
             localSessions.clear();
             // PersistenceDeviceSessionManager drains connections after marking the manager as stopped.
-            closeSessionSafe(session).block();
+            closeSessionSafe(session, owner).block();
         }
     }
 }

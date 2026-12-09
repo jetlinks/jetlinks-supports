@@ -23,8 +23,8 @@ public class ClusterConfigStorage implements ConfigStorage {
     }
 
     @Override
-    public boolean supportsCompareAndSet() {
-        return cache.supportsCompareAndSet();
+    public boolean supportsAtomicStateLifecycle() {
+        return cache.supportsAtomicStateLifecycle();
     }
 
     @Override

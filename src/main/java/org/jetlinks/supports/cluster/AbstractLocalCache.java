@@ -58,8 +58,8 @@ public abstract class AbstractLocalCache<K, V> implements ClusterCache<K, V> {
     protected abstract Mono<Void> onClear();
 
     @Override
-    public boolean supportsCompareAndSet() {
-        return clusterCache.supportsCompareAndSet();
+    public boolean supportsAtomicStateLifecycle() {
+        return clusterCache.supportsAtomicStateLifecycle();
     }
 
     @Override

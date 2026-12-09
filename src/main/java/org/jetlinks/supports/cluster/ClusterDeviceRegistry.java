@@ -607,7 +607,7 @@ public class ClusterDeviceRegistry implements DeviceRegistry, Disposable {
                     .then(device.getStateSnapshot())
                     .flatMap(snapshot -> device.unwrap(DefaultDeviceOperator.class).getReactiveStorage()
                         .flatMap(storage -> {
-                            if (!storage.supportsCompareAndSet()) return storage.clear();
+                            if (!storage.supportsAtomicStateLifecycle()) return storage.clear();
                             if (snapshot.getState() != org.jetlinks.core.device.DeviceState.noActive)
                                 return Mono.error(new java.util.ConcurrentModificationException("device connection changed during unregister"));
                             return storage.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,

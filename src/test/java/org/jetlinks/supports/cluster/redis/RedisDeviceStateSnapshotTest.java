@@ -46,6 +46,14 @@ public class RedisDeviceStateSnapshotTest {
             assertEquals(start, result.getValueSince());
             assertEquals(65, result.getRevision());
             assertEquals(DeviceState.offline, second.getConfig("state").block().as(Byte.class).byteValue());
+            DeviceStateSnapshot firstOwner = a.claimSession("node", "same-id", null, 1000, 1000, result).block();
+            assertTrue(b.confirmSession(firstOwner).block());
+            DeviceStateSnapshot secondOwner = b.claimSession("node", "same-id", null, 1000, 1000, firstOwner).block();
+            assertNotNull(secondOwner);
+            assertTrue(secondOwner.getSessionRevision() > firstOwner.getSessionRevision());
+            assertFalse(a.confirmSession(firstOwner).block());
+            assertFalse(a.offline(firstOwner).block());
+            assertNull(a.claimSession("late", "old", null, 1000, 1000, firstOwner).block());
             a.putState(DeviceState.noActive).block();
             DeviceStateSnapshot disabled = a.getStateSnapshot().block();
             first.setConfig("productId", "product").block();

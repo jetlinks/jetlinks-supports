@@ -267,8 +267,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     }
 
     @Override
-    public boolean supportsCompareAndSet() {
-        return clusterCache.supportsCompareAndSet();
+    public boolean supportsAtomicStateLifecycle() {
+        return clusterCache.supportsAtomicStateLifecycle();
     }
 
     @Override
