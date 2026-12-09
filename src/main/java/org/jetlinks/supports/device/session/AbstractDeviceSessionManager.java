@@ -529,8 +529,10 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         DeviceOperator device = session.getOperator();
         return device.getStateSnapshot()
             .defaultIfEmpty(new DeviceStateSnapshot(DeviceState.unknown, null, 0, 0))
-            .flatMap(before -> initSessionConnection(session).flatMap(alive -> {
-            if (alive || localSessions.containsKey(session.getDeviceId()))
+            .flatMap(before -> initSessionConnection(session)
+                .flatMap(alive -> alive ? Reactors.ALWAYS_TRUE : doInit(session.getDeviceId()))
+                .flatMap(alive -> {
+            if (alive)
                 return publishEvent ? fireEvent(DeviceSessionEvent.of(now, DeviceSessionEvent.Type.unregister, session, true)) : Mono.empty();
             return device.compareAndSetState(before.getRevision(), DeviceState.offline, now)
                 .map(ignored -> true)

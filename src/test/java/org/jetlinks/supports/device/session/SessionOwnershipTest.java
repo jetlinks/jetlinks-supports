@@ -86,6 +86,64 @@ public class SessionOwnershipTest {
         assertEquals(DeviceState.online,d.getState().block().byteValue());assertSame(next,m.getSession("device").block());
         assertTrue(m.events.get(m.events.size()-1).isClusterExists());
     }
+    @Test public void queuedCloseWaitsForFailedLocalCandidateAndEmitsFinalUnregister() {
+        Manager manager = new Manager();
+        DeviceOperator device = operator();
+        DeviceSession old = session(device);
+        manager.install(old);
+        manager.setSessionCloseConcurrency(0);
+        manager.remove("device", true).block();
+        Sinks.One<DeviceSession> initialization = Sinks.one();
+        manager.pendingHook = initialization.asMono();
+        DeviceSession candidate = session(device);
+        AtomicReference<Throwable> rejected = new AtomicReference<>();
+        manager.compute("device", ignored -> Mono.just(candidate)).subscribe(ignored -> {}, rejected::set);
+        AtomicBoolean closed = new AtomicBoolean();
+        manager.drainAsync().subscribe(ignored -> {}, error -> { throw new AssertionError(error); }, () -> closed.set(true));
+        assertFalse(closed.get());
+        assertEquals(1, manager.events.size());
+        initialization.tryEmitError(new IllegalStateException("candidate initialization failed"));
+        assertTrue(closed.get());
+        assertNotNull(rejected.get());
+        assertEquals(Byte.valueOf(DeviceState.offline), device.getState().block());
+        assertEquals(2, manager.events.size());
+        DeviceSessionEvent event = manager.events.get(1);
+        assertEquals(DeviceSessionEvent.Type.unregister, event.getType());
+        assertFalse(event.isClusterExists());
+        verify(candidate).close();
+    }
+
+    @Test public void queuedCloseWaitsForPublishedLocalCandidateAndKeepsItOnline() {
+        Manager manager = new Manager();
+        DeviceOperator device = operator();
+        DeviceSession old = session(device);
+        manager.install(old);
+        manager.setSessionCloseConcurrency(0);
+        manager.remove("device", true).block();
+        Sinks.One<DeviceSession> initialization = Sinks.one();
+        manager.pendingHook = initialization.asMono();
+        DeviceSession candidate = session(device);
+        AtomicReference<DeviceSession> accepted = new AtomicReference<>();
+        manager.compute("device", ignored -> Mono.just(candidate)).subscribe(accepted::set);
+        Long since = device.getStateSnapshot().block().getValueSince();
+        AtomicBoolean closed = new AtomicBoolean();
+        manager.drainAsync().subscribe(ignored -> {}, error -> { throw new AssertionError(error); }, () -> closed.set(true));
+        assertFalse(closed.get());
+        assertNull(accepted.get());
+        assertEquals(1, manager.events.size());
+        initialization.tryEmitValue(candidate);
+        assertTrue(closed.get());
+        assertSame(candidate, accepted.get());
+        assertSame(candidate, manager.getSession("device").block());
+        assertEquals(Byte.valueOf(DeviceState.online), device.getState().block());
+        assertEquals(since, device.getStateSnapshot().block().getValueSince());
+        assertEquals(3, manager.events.size());
+        DeviceSessionEvent event = manager.events.get(2);
+        assertEquals(DeviceSessionEvent.Type.unregister, event.getType());
+        assertTrue(event.isClusterExists());
+        verify(candidate, never()).close();
+    }
+
     @Test public void conflictRepeatsCompleteProbeOnceAndPreservesConcurrentReconnect() {
         Manager m=new Manager();DeviceOperator d=operator();m.install(session(d));
         m.probe=()->{d.online("new-node","new-session").block();return Mono.just(false);};
@@ -126,11 +184,13 @@ public class SessionOwnershipTest {
     }
     private static class Manager extends LocalDeviceSessionManager {
         final List<DeviceSessionEvent> events=new ArrayList<>();boolean failHook;int probes;int hooks;
+        Mono<DeviceSession> pendingHook;
         java.util.function.Supplier<Mono<Boolean>> probe=()->Mono.just(false);
         Manager(){listenEvent(e->Mono.fromRunnable(()->events.add(e)));}
         @Override protected Mono<Boolean> initSessionConnection(DeviceSession s){probes++;return probe.get();}
-        @Override protected Mono<DeviceSession> handleSessionCompute(DeviceSession old,DeviceSession next){hooks++;return failHook?Mono.error(new IllegalStateException("hook failed")):Mono.just(next);}
+        @Override protected Mono<DeviceSession> handleSessionCompute(DeviceSession old,DeviceSession next){hooks++;return failHook?Mono.error(new IllegalStateException("hook failed")):pendingHook == null ? Mono.just(next) : pendingHook;}
         DeviceSession install(DeviceSession s){return compute("device",previous->Mono.just(s)).block();}
-        void drain(){closeSink.asFlux().take(1).concatMap(pending->closeSessionSafe(pending.session())).blockLast();}
+        Mono<Void> drainAsync(){return closeSink.asFlux().take(1).concatMap(pending->closeSessionSafe(pending.session())).then();}
+        void drain(){drainAsync().block();}
     }
 }
