@@ -1,5 +1,6 @@
 package org.jetlinks.supports.cluster;
 
+import org.jetlinks.core.Value;
 import org.jetlinks.core.defaults.DefaultDeviceOperator;
 import org.jetlinks.core.device.DeviceOperator;
 import org.jetlinks.core.device.DeviceState;
@@ -18,12 +19,7 @@ import static org.junit.Assert.*;
 public class StateLifecycleCapabilityTest {
     @Test
     public void casOnlyStorageDoesNotRequireConditionalCleanupForBasicUnregister() {
-        InMemoryConfigStorage storage = new InMemoryConfigStorage() {
-            @Override public boolean supportsAtomicUpdates() { return false; }
-            @Override public Mono<Boolean> clearExcept(String key, Object expected, Collection<String> retained) {
-                return Mono.error(new AssertionError("cleanup capability was not declared"));
-            }
-        };
+        LegacyStorage storage = new LegacyStorage();
         MockProtocolSupport protocols = new MockProtocolSupport();
         StandaloneDeviceMessageBroker broker = new StandaloneDeviceMessageBroker();
         Registry registry = new Registry(storage, protocols, broker);
@@ -33,9 +29,42 @@ public class StateLifecycleCapabilityTest {
             storage.setConfig("protocol", "test").block();
             device.online("node", "session").block();
             assertNull(device.getStateSnapshot().block().getValueSince());
+            storage.trackStateAccess = true;
             registry.unregisterOperator(device).block();
+            assertEquals(1, storage.clearCalls);
+            assertEquals(0, storage.stateReads);
+            assertEquals(0, storage.stateWrites);
+            storage.trackStateAccess = false;
             assertNull(storage.getConfig("state").block());
             assertNull(storage.getConfig(DefaultDeviceOperator.STATE_SNAPSHOT).block());
+        } finally { registry.dispose(); }
+    }
+
+    @Test
+    public void legacyUnregisterPropagatesClearFailureWithoutTouchingState() {
+        LegacyStorage storage = new LegacyStorage();
+        MockProtocolSupport protocols = new MockProtocolSupport();
+        StandaloneDeviceMessageBroker broker = new StandaloneDeviceMessageBroker();
+        Registry registry = new Registry(storage, protocols, broker);
+        try {
+            DeviceOperator device = new DefaultDeviceOperator("device", protocols, ignored -> Mono.just(storage),
+                broker, registry, DeviceMessageSenderInterceptor.DO_NOTING, ignored -> Mono.just(DeviceState.online));
+            storage.setConfig("protocol", "test").block();
+            device.online("node", "session").block();
+            IllegalStateException failure = new IllegalStateException("clear failed");
+            storage.clearFailure = failure;
+            storage.trackStateAccess = true;
+            try {
+                registry.unregisterOperator(device).block();
+                fail("clear failure must remain visible");
+            } catch (IllegalStateException expected) {
+                assertSame(failure, expected);
+            }
+            assertEquals(1, storage.clearCalls);
+            assertEquals(0, storage.stateReads);
+            assertEquals(0, storage.stateWrites);
+            storage.trackStateAccess = false;
+            assertEquals(Byte.valueOf(DeviceState.online), device.getState().block());
         } finally { registry.dispose(); }
     }
 
@@ -63,6 +92,33 @@ public class StateLifecycleCapabilityTest {
             assertEquals(Byte.valueOf(DeviceState.online), device.getState().block());
             assertEquals(rebuilt.getRevision(), device.getStateSnapshot().block().getRevision());
         } finally { registry.dispose(); }
+    }
+
+    private static class LegacyStorage extends InMemoryConfigStorage {
+        boolean trackStateAccess;
+        int stateReads;
+        int stateWrites;
+        int clearCalls;
+        RuntimeException clearFailure;
+
+        @Override public boolean supportsAtomicUpdates() { return false; }
+        @Override public Mono<Boolean> clearExcept(String key, Object expected, Collection<String> retained) {
+            return Mono.error(new AssertionError("cleanup capability was not declared"));
+        }
+        @Override public Mono<Value> getConfig(String key) {
+            if (trackStateAccess && ("state".equals(key) || DefaultDeviceOperator.STATE_SNAPSHOT.equals(key))) stateReads++;
+            return super.getConfig(key);
+        }
+        @Override public void doSetConfig(String key, Object value) {
+            if (trackStateAccess && ("state".equals(key) || DefaultDeviceOperator.STATE_SNAPSHOT.equals(key))) stateWrites++;
+            super.doSetConfig(key, value);
+        }
+        @Override public Mono<Boolean> clear() {
+            return Mono.defer(() -> {
+                clearCalls++;
+                return clearFailure == null ? super.clear() : Mono.error(clearFailure);
+            });
+        }
     }
 
     private static class Registry extends ClusterDeviceRegistry {

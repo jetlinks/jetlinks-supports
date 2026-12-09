@@ -109,9 +109,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
 
     protected abstract Flux<DeviceSessionInfo> remoteDeviceSessions(String deviceId);
 
-    protected record PendingClose(DeviceSession session) { }
-
-    protected Sinks.Many<PendingClose> closeSink = Reactors.createMany();
+    protected Sinks.Many<DeviceSession> closeSink = Reactors.createMany();
     private volatile long closeWip = 0;
 
     public void init() {
@@ -131,7 +129,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 .onBackpressureBuffer()
                 .concatMap(flux -> Flux
                     .fromIterable(flux)
-                    .flatMap(pending -> closeSessionSafe(pending.session()))
+                    .flatMap(this::closeSessionSafe)
                     .then(), 0)
                 .subscribe()
         );
@@ -499,10 +497,6 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             .ref();
     }
 
-    private Mono<DeviceSession> handleSessionCompute0(DeviceSession old, DeviceSession newSession) {
-        return handleSessionCompute(old, newSession);
-    }
-
     protected Mono<DeviceSession> handleSessionCompute(DeviceSession old, DeviceSession newSession) {
         return Mono.just(newSession);
     }
@@ -549,7 +543,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
 
     protected final Mono<Void> closeSession(DeviceSession session) {
         if (CLOSE_WIP.incrementAndGet(this) > sessionCloseConcurrency
-            && closeSink.tryEmitNext(new PendingClose(session)).isSuccess()) return Mono.empty();
+            && closeSink.tryEmitNext(session).isSuccess()) return Mono.empty();
         return closeSession0(session);
     }
 
@@ -726,7 +720,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 .flatMap(clusterExists -> Mono.defer(() -> {
                     if (isDisposed() || manager.localSessions.get(deviceId) != this)
                         return Mono.error(new java.util.ConcurrentModificationException("session ref changed before initialization"));
-                    return manager.handleSessionCompute0(old, session);
+                    return manager.handleSessionCompute(old, session);
                 })
                     .switchIfEmpty(Mono.error(new IllegalStateException("session registration hook declined")))
                     .flatMap(next -> {
@@ -782,7 +776,6 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             if (loaded != null && !session.equals(loaded)) {
                 loaded.close();
             }
-            LOADED.set(this, session);
             @SuppressWarnings("all")
             Sinks.One<DeviceSession> await = AWAIT.getAndSet(this, null);
             if (await != null) {
@@ -905,7 +898,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                     .subscribe(
                         loaded -> {
                             afterLoaded(loaded);
-                            async.emitValue(LOADED.get(this), Reactors.emitFailureHandler());
+                            async.emitValue(loaded, Reactors.emitFailureHandler());
                         },
                         err -> {
                             loadError(err);

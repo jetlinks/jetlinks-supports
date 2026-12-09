@@ -603,18 +603,21 @@ public class ClusterDeviceRegistry implements DeviceRegistry, Disposable {
             .then(
                 device
                     .unwrap(DefaultDeviceOperator.class)
-                    .putState(org.jetlinks.core.device.DeviceState.noActive)
-                    .then(device.getStateSnapshot())
-                    .flatMap(snapshot -> device.unwrap(DefaultDeviceOperator.class).getReactiveStorage()
-                        .flatMap(storage -> {
-                            if (!storage.supportsAtomicUpdates()) return storage.clear();
-                            if (snapshot.getState() != org.jetlinks.core.device.DeviceState.noActive)
-                                return Mono.error(new java.util.ConcurrentModificationException("device connection changed during unregister"));
-                            return storage.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
-                                com.alibaba.fastjson.JSON.toJSONString(snapshot), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state"))
-                                .flatMap(cleared -> cleared ? Mono.just(true)
-                                    : Mono.error(new java.util.ConcurrentModificationException("device connection changed during unregister")));
-                        }))
+                    .getReactiveStorage()
+                    .flatMap(storage -> {
+                        if (!storage.supportsAtomicUpdates()) return storage.clear();
+                        return device.unwrap(DefaultDeviceOperator.class)
+                            .putState(org.jetlinks.core.device.DeviceState.noActive)
+                            .then(device.getStateSnapshot())
+                            .flatMap(snapshot -> {
+                                if (snapshot.getState() != org.jetlinks.core.device.DeviceState.noActive)
+                                    return Mono.error(new java.util.ConcurrentModificationException("device connection changed during unregister"));
+                                return storage.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
+                                    com.alibaba.fastjson.JSON.toJSONString(snapshot), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state"))
+                                    .flatMap(cleared -> cleared ? Mono.just(true)
+                                        : Mono.error(new java.util.ConcurrentModificationException("device connection changed during unregister")));
+                            });
+                    })
             )
             .then();
     }

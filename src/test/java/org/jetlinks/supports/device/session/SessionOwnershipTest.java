@@ -58,6 +58,23 @@ public class SessionOwnershipTest {
         assertEquals(revision,d.getStateSnapshot().block().getRevision());assertEquals(2,m.hooks);
         verify(same,never()).close();
     }
+    @Test public void replacedLoadingRefStillReturnsThePublishedWinnerToItsOldSubscriber() {
+        Manager manager = new Manager();
+        DeviceOperator device = operator();
+        Sinks.One<DeviceSession> source = Sinks.one();
+        AtomicReference<DeviceSession> originalResult = new AtomicReference<>();
+        manager.compute("device", ignored -> source.asMono()).subscribe(originalResult::set);
+        assertEquals(Long.valueOf(0), manager.remove("device", true).block());
+        DeviceSession winner = session(device);
+        manager.install(winner);
+        DeviceSession lateCandidate = session(device);
+        source.tryEmitValue(lateCandidate);
+        assertSame(winner, originalResult.get());
+        assertSame(winner, manager.getSession("device").block());
+        verify(lateCandidate).close();
+        verify(winner, never()).close();
+    }
+
     @Test public void sameNodeReplacementAcceptsBeforePublishingAndClosesOnlyTheOldSession() {
         Manager m=new Manager();DeviceOperator d=operator();DeviceSession first=session(d);DeviceSession second=session(d);
         assertSame(first,m.install(first));assertSame(second,m.install(second));
@@ -190,7 +207,7 @@ public class SessionOwnershipTest {
         @Override protected Mono<Boolean> initSessionConnection(DeviceSession s){probes++;return probe.get();}
         @Override protected Mono<DeviceSession> handleSessionCompute(DeviceSession old,DeviceSession next){hooks++;return failHook?Mono.error(new IllegalStateException("hook failed")):pendingHook == null ? Mono.just(next) : pendingHook;}
         DeviceSession install(DeviceSession s){return compute("device",previous->Mono.just(s)).block();}
-        Mono<Void> drainAsync(){return closeSink.asFlux().take(1).concatMap(pending->closeSessionSafe(pending.session())).then();}
+        Mono<Void> drainAsync(){return closeSink.asFlux().take(1).concatMap(this::closeSessionSafe).then();}
         void drain(){drainAsync().block();}
     }
 }
