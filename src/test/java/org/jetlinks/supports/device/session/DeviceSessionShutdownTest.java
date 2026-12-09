@@ -55,7 +55,7 @@ public class DeviceSessionShutdownTest {
             assertFalse(closed.isClusterExists());
             long offlineAt = fixture.device.getOfflineTime().block();
             assertTrue(offlineAt >= closed.getTimestamp());
-            long reconnectedAt = offlineAt + 1;
+            long reconnectedAt = System.currentTimeMillis();
             fixture.two.connect(fixture.device, reconnectedAt);
             assertEquals(Byte.valueOf(DeviceState.online), fixture.device.getState().block());
             assertEquals(Long.valueOf(reconnectedAt), fixture.device.getOnlineTime().block());

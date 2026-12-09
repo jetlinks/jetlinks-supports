@@ -629,7 +629,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         return session.getOperator().getStateSnapshot()
             .defaultIfEmpty(new DeviceStateSnapshot(org.jetlinks.core.device.DeviceState.unknown, null, 0, 0, null, null))
             .flatMap(expected ->
-            remoteSessionIsAlive(session.getDeviceId()).map(alive -> alive || old != null && old.isAlive())
+            (old != null && old.isAlive() ? Reactors.ALWAYS_TRUE : remoteSessionIsAlive(session.getDeviceId()))
                 .flatMap(alive -> session.getOperator()
                 .claimSession(getCurrentServerId(), session.getId(),
                     session.getClientAddress().map(InetSocketAddress::toString).orElse(null),

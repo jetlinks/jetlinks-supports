@@ -58,15 +58,8 @@ public abstract class AbstractLocalCache<K, V> implements ClusterCache<K, V> {
     protected abstract Mono<Void> onClear();
 
     @Override
-    public boolean supportsAtomicStateLifecycle() {
-        return clusterCache.supportsAtomicStateLifecycle();
-    }
-
-    @Override
-    public Mono<Void> clearExcept(Collection<K> retainedKeys) {
-        return clusterCache.clearExcept(retainedKeys)
-            .then(Mono.fromRunnable(cache::invalidateAll))
-            .then(onClear());
+    public boolean supportsAtomicUpdates() {
+        return clusterCache.supportsAtomicUpdates();
     }
 
     @Override

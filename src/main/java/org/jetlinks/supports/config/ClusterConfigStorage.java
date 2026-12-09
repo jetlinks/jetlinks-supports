@@ -23,18 +23,13 @@ public class ClusterConfigStorage implements ConfigStorage {
     }
 
     @Override
-    public boolean supportsAtomicStateLifecycle() {
-        return cache.supportsAtomicStateLifecycle();
+    public boolean supportsAtomicUpdates() {
+        return cache.supportsAtomicUpdates();
     }
 
     @Override
     public Mono<Boolean> compareAndSet(String key, Object expected, Map<String, Object> updates) {
         return cache.compareAndSet(key, expected, updates);
-    }
-
-    @Override
-    public Mono<Boolean> clearExcept(Collection<String> retainedKeys) {
-        return cache.clearExcept(retainedKeys).thenReturn(true);
     }
 
     @Override

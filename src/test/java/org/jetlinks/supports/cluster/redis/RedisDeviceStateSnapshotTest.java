@@ -17,7 +17,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.UUID;
 
 import static org.junit.Assert.*;
@@ -59,15 +59,16 @@ public class RedisDeviceStateSnapshotTest {
             first.setConfig("productId", "product").block();
             b.online("new-node", "new-session").block();
             assertFalse(first.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
-                com.alibaba.fastjson.JSON.toJSONString(disabled), Collections.singleton(DefaultDeviceOperator.STATE_SNAPSHOT)).block());
+                com.alibaba.fastjson.JSON.toJSONString(disabled), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state")).block());
             assertEquals("product", second.getConfig("productId").block().asString());
             assertEquals("new-node", b.getConnectionServerId().block());
             a.putState(DeviceState.noActive).block();
             disabled = a.getStateSnapshot().block();
             long disabledRevision = disabled.getRevision();
             assertTrue(first.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
-                com.alibaba.fastjson.JSON.toJSONString(disabled), Collections.singleton(DefaultDeviceOperator.STATE_SNAPSHOT)).block());
+                com.alibaba.fastjson.JSON.toJSONString(disabled), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state")).block());
             assertNull(second.getConfig("productId").block());
+            assertEquals(DeviceState.noActive, b.getState().block().byteValue());
             b.online("server", "session").block();
             assertEquals(disabledRevision + 1, b.getStateSnapshot().block().getRevision());
             assertEquals(DeviceState.online, b.getState().block().byteValue());

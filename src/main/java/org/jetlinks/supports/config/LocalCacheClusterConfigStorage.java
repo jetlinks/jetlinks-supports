@@ -267,16 +267,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     }
 
     @Override
-    public boolean supportsAtomicStateLifecycle() {
-        return clusterCache.supportsAtomicStateLifecycle();
-    }
-
-    @Override
-    public Mono<Boolean> clearExcept(Collection<String> retainedKeys) {
-        return clusterCache.clearExcept(retainedKeys)
-            .then(Mono.fromRunnable(caches::clear))
-            .then(notify(CacheNotify.expiresAll(id)))
-            .thenReturn(true);
+    public boolean supportsAtomicUpdates() {
+        return clusterCache.supportsAtomicUpdates();
     }
 
     @Override

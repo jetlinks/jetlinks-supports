@@ -18,11 +18,6 @@ public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
             + "if (ARGV[2]=='0' and old) or (ARGV[2]=='1' and old~=ARGV[3]) then return 0 end; "
             + "for i=4,#ARGV,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end; return 1"
     ).getBytes(java.nio.charset.StandardCharsets.UTF_8)).asReadOnlyBuffer();
-    private static final java.nio.ByteBuffer CLEAR_EXCEPT = java.nio.ByteBuffer.wrap((
-        "local keep={}; for i=1,#ARGV do keep[ARGV[i]]=true end; "
-            + "for _,field in ipairs(redis.call('HKEYS',KEYS[1])) do "
-            + "if not keep[field] then redis.call('HDEL',KEYS[1],field) end end; return 1"
-    ).getBytes(java.nio.charset.StandardCharsets.UTF_8)).asReadOnlyBuffer();
     private static final java.nio.ByteBuffer CONDITIONAL_CLEAR_EXCEPT = java.nio.ByteBuffer.wrap((
         "local old=redis.call('HGET',KEYS[1],ARGV[1]); "
             + "if (ARGV[2]=='0' and old) or (ARGV[2]=='1' and old~=ARGV[3]) then return 0 end; "
@@ -77,24 +72,8 @@ public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
     }
 
     @Override
-    public boolean supportsAtomicStateLifecycle() {
+    public boolean supportsAtomicUpdates() {
         return redis != null;
-    }
-
-    @Override
-    @SuppressWarnings("unchecked")
-    public Mono<Void> clearExcept(Collection<K> retainedKeys) {
-        return Mono.defer(() -> {
-            if (redis == null) return ClusterCache.super.clearExcept(retainedKeys);
-            var context = redis.getSerializationContext();
-            var field = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashKeySerializationPair();
-            List<java.nio.ByteBuffer> args = new ArrayList<>();
-            args.add(context.getKeySerializationPair().write(redisKey));
-            retainedKeys.forEach(key -> args.add(field.write(key)));
-            return redis.execute(connection -> connection.scriptingCommands().<Long>eval(
-                CLEAR_EXCEPT.duplicate(), org.springframework.data.redis.connection.ReturnType.INTEGER,
-                1, args.toArray(new java.nio.ByteBuffer[0]))).then();
-        });
     }
 
     @Override

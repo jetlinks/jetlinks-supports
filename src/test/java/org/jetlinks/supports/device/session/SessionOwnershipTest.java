@@ -78,11 +78,11 @@ public class SessionOwnershipTest {
             Manager manager = new Manager();
             DeviceOperator device = mock(DeviceOperator.class, CALLS_REAL_METHODS);
             when(device.getState()).thenReturn(Mono.just(DeviceState.online));
-            when(device.online(any(), any(), any(), anyLong(), anyLong())).thenReturn(Mono.just(true));
+            when(device.online(any(), any(), anyLong())).thenReturn(Mono.just(true));
             DeviceSession first = session(device);
             assertSame(first, manager.install(first));
             int registered = manager.events.size();
-            when(device.online(any(), any(), any(), anyLong(), anyLong())).thenReturn(rejection);
+            when(device.online(any(), any(), anyLong())).thenReturn(rejection);
             DeviceSession rejected = session(device);
             assertSame(first, manager.install(rejected));
             assertSame(first, manager.getSession("device").block());
@@ -127,23 +127,54 @@ public class SessionOwnershipTest {
     @Test
     public void aClaimDelayedBehindAnotherOwnerCannotPublishOrCloseTheCurrentLocalSession() {
         Manager manager = new Manager();
-        DeviceOperator device = operator();
+        InMemoryConfigStorage storage = new InMemoryConfigStorage();
+        DeviceOperator device = spy(operator(storage));
         DeviceSession first = session(device);
         manager.install(first);
-        Sinks.One<Boolean> availability = Sinks.one();
-        manager.remoteAvailability = availability.asMono();
+        Sinks.One<Boolean> acceptance = Sinks.one();
+        doAnswer(call -> {
+            @SuppressWarnings("unchecked")
+            Mono<DeviceStateSnapshot> actual = (Mono<DeviceStateSnapshot>) call.callRealMethod();
+            return acceptance.asMono().then(actual);
+        }).when(device).claimSession(any(), any(), any(), anyLong(), anyLong(), any(DeviceStateSnapshot.class));
         DeviceSession candidate = session(device);
         AtomicReference<DeviceSession> result = new AtomicReference<>();
         manager.compute("device", previous -> Mono.just(candidate)).subscribe(result::set);
-        DeviceStateSnapshot accepted = device.claimSession("other-node", "other-session", null, -1, 1000,
+        DeviceStateSnapshot accepted = operator(storage).claimSession("other-node", "other-session", null, -1, 1000,
             device.getStateSnapshot().block()).block();
-        availability.tryEmitValue(false);
+        acceptance.tryEmitValue(true);
         assertSame(first, result.get());
         assertSame(first, manager.getSession("device").block());
         verify(first, never()).close();
         verify(candidate).close();
         assertEquals(accepted.getSessionRevision(), device.getStateSnapshot().block().getSessionRevision());
         assertEquals(1, manager.events.size());
+    }
+
+    @Test
+    public void aLiveLocalPredecessorSkipsPeerInvocationAndSubscriptionButStillClaimsTheOwner() {
+        Manager manager = new Manager();
+        DeviceOperator device = operator();
+        DeviceSession first = session(device);
+        manager.install(first);
+        assertEquals(1, manager.peerCalls);
+        assertEquals(1, manager.peerSubscriptions);
+        DeviceStateSnapshot previous = manager.owner(first);
+        manager.remoteAvailability = Mono.error(new AssertionError("live local replacement must not query peers"));
+        DeviceSession next = session(device);
+        assertSame(next, manager.install(next));
+        assertEquals(1, manager.peerCalls);
+        assertEquals(1, manager.peerSubscriptions);
+        assertTrue(manager.owner(next).getSessionRevision() > previous.getSessionRevision());
+
+        Manager dead = new Manager();
+        DeviceOperator other = operator();
+        DeviceSession expired = session(other);
+        dead.install(expired);
+        when(expired.isAlive()).thenReturn(false);
+        assertNotNull(dead.install(session(other)));
+        assertEquals(2, dead.peerCalls);
+        assertEquals(2, dead.peerSubscriptions);
     }
 
     @Test
@@ -280,11 +311,16 @@ public class SessionOwnershipTest {
     private static class Manager extends LocalDeviceSessionManager {
         final List<DeviceSessionEvent> events = new ArrayList<>();
         Mono<Boolean> remoteAvailability = Mono.just(false);
+        int peerCalls;
+        int peerSubscriptions;
         String hookMode;
         Runnable beforeHookFailure;
         boolean failRegisterEvent;
         Manager() { listenEvent(event -> Mono.fromRunnable(() -> events.add(event))); }
-        @Override protected Mono<Boolean> remoteSessionIsAlive(String deviceId) { return remoteAvailability; }
+        @Override protected Mono<Boolean> remoteSessionIsAlive(String deviceId) {
+            peerCalls++;
+            return Mono.defer(() -> { peerSubscriptions++; return remoteAvailability; });
+        }
         @Override protected Mono<DeviceSession> handleSessionCompute(DeviceSession old, DeviceSession next, DeviceStateSnapshot owner) {
             if ("error".equals(hookMode)) {
                 if (beforeHookFailure != null) beforeHookFailure.run();
