@@ -252,8 +252,9 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
     protected final Mono<Boolean> syncConnectionInfo(DeviceOperator device, DeviceSession session) {
         return device
             .online(getCurrentServerId(),
+                    session.getId(),
                     session.getClientAddress().map(String::valueOf).orElse(""),
-                    -1)
+                    -1, session.connectTime())
             .thenReturn(true);
 //
 //        return device
@@ -523,8 +524,9 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             return newSession
                 .getOperator()
                 .online(getCurrentServerId(),
+                        newSession.getId(),
                         newSession.getClientAddress().map(InetSocketAddress::toString).orElse(null),
-                        -1)
+                        -1, newSession.connectTime())
                 .then(handleSessionCompute(old, newSession));
         }
         return handleSessionCompute(old, newSession);
@@ -570,7 +572,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                     log.info("device [{}] session [{}] closed", session.getDeviceId(), session);
                     return session
                         .getOperator()
-                        .offline()
+                        .offline(getCurrentServerId(), session.getId(), session.connectTime())
                         .then(
                             fireEvent(DeviceSessionEvent.of(now, DeviceSessionEvent.Type.unregister, session, false))
                         );
@@ -624,8 +626,9 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             .flatMap(alive -> session
                 .getOperator()
                 .online(getCurrentServerId(),
+                        session.getId(),
                         session.getClientAddress().map(InetSocketAddress::toString).orElse(null),
-                        alive ? -1 : session.connectTime())
+                        alive ? -1 : session.connectTime(), session.connectTime())
                 .then(fireEvent(DeviceSessionEvent.of(
                     session.connectTime(),
                     DeviceSessionEvent.Type.register,
@@ -657,10 +660,11 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         if (ref != null && (session = ref.loaded) != null && (device = ref.loaded.getOperator()) != null) {
             return device
                 .online(getCurrentServerId(),
+                        session.getId(),
                         session
                             .getClientAddress()
                             .map(String::valueOf).orElse(""),
-                        -1)
+                        -1, session.connectTime())
                 .thenReturn(true);
         }
         return Mono.empty();
@@ -690,7 +694,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                         Mono<Void> before = Mono.empty();
                         if (sameServer) {
                             //同一个服务
-                            before = session.getOperator().offline().then();
+                            before = session.getOperator().offline(getCurrentServerId(), session.getId(), session.connectTime()).then();
                         }
                         return before
                             .then(this.fireEvent(DeviceSessionEvent.of(

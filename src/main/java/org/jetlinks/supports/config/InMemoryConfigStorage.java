@@ -19,6 +19,48 @@ public class InMemoryConfigStorage implements ConfigStorage {
     private final ConcurrentMap<String, Object> storage = new ConcurrentHashMap<>();
 
     @Override
+    public boolean supportsCompareAndSet() {
+        return true;
+    }
+
+    @Override
+    public Mono<Boolean> clearExcept(Collection<String> retainedKeys) {
+        return Mono.fromSupplier(() -> {
+            synchronized (storage) {
+                storage.keySet().removeIf(key -> !retainedKeys.contains(key));
+                return true;
+            }
+        });
+    }
+
+    @Override
+    public Mono<Boolean> clearExcept(String key, Object expected, Collection<String> retainedKeys) {
+        return Mono.fromSupplier(() -> {
+            synchronized (storage) {
+                if (!java.util.Objects.equals(storage.get(key), expected)) return false;
+                storage.keySet().removeIf(name -> !retainedKeys.contains(name));
+                return true;
+            }
+        });
+    }
+
+    @Override
+    public Mono<Boolean> compareAndSet(String key, Object expected, Map<String, Object> updates) {
+        return Mono.fromSupplier(() -> {
+            if (!updates.containsKey(key)) throw new IllegalArgumentException("comparison key missing from update");
+            updates.forEach((name, value) -> {
+                java.util.Objects.requireNonNull(name, "atomic update key");
+                java.util.Objects.requireNonNull(value, "atomic update value");
+            });
+            synchronized (storage) {
+                if (!java.util.Objects.equals(storage.get(key), expected)) return false;
+                storage.putAll(updates);
+                return true;
+            }
+        });
+    }
+
+    @Override
     public Mono<Value> getConfig(String key) {
         return Mono.fromSupplier(()->storage.get(key))
                 .map(Value::simple);

@@ -23,6 +23,26 @@ public class ClusterConfigStorage implements ConfigStorage {
     }
 
     @Override
+    public boolean supportsCompareAndSet() {
+        return cache.supportsCompareAndSet();
+    }
+
+    @Override
+    public Mono<Boolean> compareAndSet(String key, Object expected, Map<String, Object> updates) {
+        return cache.compareAndSet(key, expected, updates);
+    }
+
+    @Override
+    public Mono<Boolean> clearExcept(Collection<String> retainedKeys) {
+        return cache.clearExcept(retainedKeys).thenReturn(true);
+    }
+
+    @Override
+    public Mono<Boolean> clearExcept(String key, Object expected, Collection<String> retainedKeys) {
+        return cache.clearExcept(key, expected, retainedKeys);
+    }
+
+    @Override
     public Mono<Value> getConfig(String key) {
         if (StringUtils.isEmpty(key)) {
             return Mono.empty();
