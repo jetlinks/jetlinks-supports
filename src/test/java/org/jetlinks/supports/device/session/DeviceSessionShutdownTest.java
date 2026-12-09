@@ -78,6 +78,59 @@ public class DeviceSessionShutdownTest {
         }
     }
 
+    @Test public void closingNewestNodeFirstHandsRoutingBackToStillLivePeer() {
+        try(Fixture f=new Fixture()) {
+            DeviceSession first=f.one.connect(f.device,1000);DeviceSession second=f.two.connect(f.device,2000);
+            Long since=f.device.getStateSnapshot().block().getValueSince();
+            f.two.shutdownConnection(second);
+            assertTrue(first.isAlive());assertEquals(Byte.valueOf(DeviceState.online),f.device.getState().block());
+            assertEquals("one",f.device.getConnectionServerId().block());
+            assertEquals(since,f.device.getStateSnapshot().block().getValueSince());
+            assertTrue(f.two.events.get(f.two.events.size()-1).isClusterExists());
+            f.one.shutdownConnection(first);assertEquals(Byte.valueOf(DeviceState.offline),f.device.getState().block());
+        }
+    }
+    @Test public void simultaneousNodesBothAcceptConnections() {
+        try(Fixture f=new Fixture()) {
+            var sessions=Flux.merge(f.one.connectAsync(f.device,1000).subscribeOn(reactor.core.scheduler.Schedulers.parallel()),
+                f.two.connectAsync(f.device,2000).subscribeOn(reactor.core.scheduler.Schedulers.parallel())).collectList().block();
+            assertEquals(2,sessions.size());assertTrue(sessions.stream().allMatch(DeviceSession::isAlive));
+            assertEquals(Long.valueOf(1),f.one.totalSessions(true).block());assertEquals(Long.valueOf(1),f.two.totalSessions(true).block());
+        }
+    }
+
+    @Test public void closeWaitsForAnUnpublishedPeerAndHandsOverAfterAcceptance() {
+        try(Fixture f=new Fixture()) {
+            DeviceSession b=f.two.connect(f.device,1000);
+            reactor.core.publisher.Sinks.One<DeviceSession> gate=reactor.core.publisher.Sinks.one();
+            java.util.concurrent.atomic.AtomicReference<DeviceSession> pending=new java.util.concurrent.atomic.AtomicReference<>();
+            f.one.hook=next->{pending.set(next);return gate.asMono();};
+            java.util.concurrent.atomic.AtomicReference<DeviceSession> accepted=new java.util.concurrent.atomic.AtomicReference<>();
+            f.one.connectAsync(f.device,2000).subscribe(accepted::set);
+            java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
+            f.two.shutdownConnectionAsync(b).subscribe(ignored->{},error->{throw new AssertionError(error);},()->closed.set(true));
+            assertFalse(closed.get());gate.tryEmitValue(pending.get());
+            assertTrue(closed.get());assertNotNull(accepted.get());assertTrue(accepted.get().isAlive());
+            assertEquals(Byte.valueOf(DeviceState.online),f.device.getState().block());
+            assertTrue(f.two.events.get(f.two.events.size()-1).isClusterExists());
+        }
+    }
+    @Test public void failedUnpublishedPeerCannotLeaveGhostOnlineWhenLastPublishedPeerCloses() {
+        try(Fixture f=new Fixture()) {
+            DeviceSession b=f.two.connect(f.device,1000);
+            reactor.core.publisher.Sinks.One<DeviceSession> gate=reactor.core.publisher.Sinks.one();
+            f.one.hook=next->gate.asMono();
+            java.util.concurrent.atomic.AtomicReference<Throwable> failure=new java.util.concurrent.atomic.AtomicReference<>();
+            f.one.connectAsync(f.device,2000).subscribe(ignored->{},failure::set);
+            java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
+            f.two.shutdownConnectionAsync(b).subscribe(ignored->{},error->{throw new AssertionError(error);},()->closed.set(true));
+            assertFalse(closed.get());gate.tryEmitError(new IllegalStateException("initialization failed"));
+            assertTrue(closed.get());assertNotNull(failure.get());
+            assertEquals(Byte.valueOf(DeviceState.offline),f.device.getState().block());
+            assertTrue(f.one.events.isEmpty());
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final DeviceOperator device;
         ClosingManager one;
@@ -116,6 +169,8 @@ public class DeviceSessionShutdownTest {
 
     private static final class ClosingManager extends ClusterDeviceSessionManager {
         final List<DeviceSessionEvent> events = new ArrayList<>();
+        java.util.function.Function<DeviceSession,Mono<DeviceSession>> hook=Mono::just;
+        @Override protected Mono<DeviceSession> handleSessionCompute(DeviceSession old,DeviceSession next){return hook.apply(next);}
 
         ClosingManager(RpcManager rpc) {
             super(rpc);
@@ -123,21 +178,24 @@ public class DeviceSessionShutdownTest {
         }
 
         DeviceSession connect(DeviceOperator device, long connectedAt) {
+            return connectAsync(device, connectedAt).block();
+        }
+        Mono<DeviceSession> connectAsync(DeviceOperator device, long connectedAt) {
             var session = new LostDeviceSession("session", device, DefaultTransport.TCP, connectedAt) {
                 private boolean alive = true;
                 @Override public boolean isAlive() { return alive; }
                 @Override public Mono<Boolean> isAliveAsync() { return Mono.fromSupplier(this::isAlive); }
                 @Override public void close() { alive = false; }
             };
-            return compute(device.getDeviceId(), Mono.just(session), Mono::just).block();
+            return compute(device.getDeviceId(), Mono.just(session), Mono::just);
         }
 
-        void shutdownConnection(DeviceSession session) {
-            var owner = localSessions.get(session.getDeviceId()).owner(session);
+        void shutdownConnection(DeviceSession session) { shutdownConnectionAsync(session).block(); }
+        Mono<Void> shutdownConnectionAsync(DeviceSession session) {
             shutdown();
             localSessions.clear();
             // PersistenceDeviceSessionManager drains connections after marking the manager as stopped.
-            closeSessionSafe(session, owner).block();
+            return closeSessionSafe(session);
         }
     }
 }

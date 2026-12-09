@@ -6,6 +6,7 @@ import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.jctools.maps.NonBlockingHashMap;
 import org.jetlinks.core.device.DeviceOperator;
+import org.jetlinks.core.device.DeviceState;
 import org.jetlinks.core.device.DeviceStateSnapshot;
 import org.jetlinks.core.device.session.DeviceSessionObservationBatchRequest;
 import org.jetlinks.core.device.session.DeviceSessionObservations;
@@ -108,8 +109,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
 
     protected abstract Flux<DeviceSessionInfo> remoteDeviceSessions(String deviceId);
 
-    protected record PendingClose(DeviceSession session, DeviceStateSnapshot owner) { }
-    private record SessionClaim(DeviceStateSnapshot owner, boolean clusterExists) { }
+    protected record PendingClose(DeviceSession session) { }
 
     protected Sinks.Many<PendingClose> closeSink = Reactors.createMany();
     private volatile long closeWip = 0;
@@ -131,7 +131,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 .onBackpressureBuffer()
                 .concatMap(flux -> Flux
                     .fromIterable(flux)
-                    .flatMap(pending -> closeSessionSafe(pending.session(), pending.owner()))
+                    .flatMap(pending -> closeSessionSafe(pending.session()))
                     .then(), 0)
                 .subscribe()
         );
@@ -253,21 +253,8 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
     }
 
     protected final Mono<Boolean> syncConnectionInfo(DeviceOperator device, DeviceSession session) {
-        DeviceSessionRef ref = localSessions.get(session.getDeviceId());
-        DeviceStateSnapshot owner = ref == null ? null : ref.owner(session);
-        return owner == null ? Reactors.ALWAYS_FALSE : device.confirmSession(owner).defaultIfEmpty(false);
-//
-//        return device
-//                .getConnectionServerId()
-//                .filter(getCurrentServerId()::equals)
-//                //serverId为空或者不是当前服务器，则同步连接信息
-//                .switchIfEmpty(Mono.defer(() -> device
-//                        .online(getCurrentServerId(),
-//                                session.getClientAddress().map(String::valueOf).orElse(""),
-//                                -1)
-//                        .then(Mono.empty())))
-//                .thenReturn(true);
-
+        return device.online(getCurrentServerId(),
+            session.getClientAddress().map(String::valueOf).orElse(""), -1);
     }
 
     @Override
@@ -512,97 +499,56 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             .ref();
     }
 
-    private Mono<DeviceSession> handleSessionCompute0(DeviceSession old,
-                                                      DeviceSession newSession, DeviceStateSnapshot owner) {
-        //会话发生了变化,更新一下设备缓存的连接信息
-        if (old != null
-            && old.isChanged(newSession)
-            && newSession.getOperator() != null) {
-            log.info("device [{}] session [{}] changed to [{}]", old.getDeviceId(), old, newSession);
-        }
-        return handleSessionCompute(old, newSession, owner);
-    }
-
-    protected Mono<DeviceSession> handleSessionCompute(DeviceSession old, DeviceSession newSession,
-                                                       DeviceStateSnapshot owner) {
+    private Mono<DeviceSession> handleSessionCompute0(DeviceSession old, DeviceSession newSession) {
         return handleSessionCompute(old, newSession);
     }
 
-    protected Mono<DeviceSession> handleSessionCompute(DeviceSession old,
-                                                       DeviceSession newSession) {
+    protected Mono<DeviceSession> handleSessionCompute(DeviceSession old, DeviceSession newSession) {
         return Mono.just(newSession);
     }
 
     protected final Mono<Void> closeSessionSafe(DeviceSession session) {
-        DeviceSessionRef ref = localSessions.get(session.getDeviceId());
-        return closeSessionSafe(session, ref == null ? null : ref.owner(session));
+        return closeSession0(session).onErrorResume(err -> {
+            log.warn("close session [{}] error", session.getDeviceId(), err);
+            return Mono.empty();
+        });
     }
 
-    protected final Mono<Void> closeSessionSafe(DeviceSession session, DeviceStateSnapshot owner) {
-        return closeSession0(session, owner)
-            .onErrorResume(err -> {
-                log.warn("close session [{}] error", session.getDeviceId(), err);
-                return Mono.empty();
-            });
-    }
-
-    private Mono<Void> closeSession0(DeviceSession session, DeviceStateSnapshot owner) {
+    private Mono<Void> closeSession0(DeviceSession session) {
         long now = System.currentTimeMillis();
-        DeviceSessionInfo info = DeviceSessionInfo.of(getCurrentServerId(), session);
-        try {
-            session.close();
-        } catch (Throwable ignore) {
-        }
-        // 停机期间的真实断开仍须检查其他节点并完成离线事件，不能沿用旧上线时间。
+        try { session.close(); } catch (Throwable ignore) { }
         if (session.getOperator() == null) {
             CLOSE_WIP.decrementAndGet(this);
             return Mono.empty();
         }
-        return this
-            //初始化会话连接信息,判断设备是否在其他服务节点还存在连接
-            .initSessionConnection(session)
-            .flatMap(alive -> {
-                //其他节点存活
-                //或者本地会话存在,可能在离线的同时又上线了?
-                //都认为设备会话依然存活
-                boolean sessionExists = alive || localSessions.containsKey(session.getDeviceId());
-                if (sessionExists) {
-                    log.info("device [{}] session [{}] closed,but session still exists!", session.getDeviceId(), session);
-                    return fireEvent(DeviceSessionEvent.of(now, DeviceSessionEvent.Type.unregister, session, true));
-                } else {
-                    log.info("device [{}] session [{}] closed", session.getDeviceId(), session);
-                    if (owner == null) return Mono.empty();
-                    return session.getOperator().offline(owner).defaultIfEmpty(false)
-                        .flatMap(accepted -> accepted
-                            ? fireEvent(DeviceSessionEvent.of(now, DeviceSessionEvent.Type.unregister, session, false))
-                            : Mono.empty());
-                }
-            })
-            .doAfterTerminate(() -> CLOSE_WIP.decrementAndGet(this))
-            .as(MonoTracer.create(
-                DeviceTracer.SpanName.sessionClosed(session.getDeviceId()),
-                span -> span.setAttributeLazy(
-                    DeviceTracer.SpanKey.session,
-                    () -> ObjectMappers.toJsonString(info))));
+        return finishClose(session, now, 0, true)
+            .doFinally(ignored -> CLOSE_WIP.decrementAndGet(this));
     }
 
-    protected long getCloseWip() {
-        return CLOSE_WIP.get(this);
+    private Mono<Void> finishClose(DeviceSession session, long now, int attempt, boolean publishEvent) {
+        DeviceOperator device = session.getOperator();
+        return device.getStateSnapshot()
+            .defaultIfEmpty(new DeviceStateSnapshot(DeviceState.unknown, null, 0, 0))
+            .flatMap(before -> initSessionConnection(session).flatMap(alive -> {
+            if (alive || localSessions.containsKey(session.getDeviceId()))
+                return publishEvent ? fireEvent(DeviceSessionEvent.of(now, DeviceSessionEvent.Type.unregister, session, true)) : Mono.empty();
+            return device.compareAndSetState(before.getRevision(), DeviceState.offline, now)
+                .map(ignored -> true)
+                .onErrorResume(UnsupportedOperationException.class, ignored -> device.offline())
+                .flatMap(accepted -> accepted ? (publishEvent ? fireEvent(DeviceSessionEvent.of(now,
+                    DeviceSessionEvent.Type.unregister, session, false)) : Mono.<Void>empty()).thenReturn(true) : Mono.just(false))
+                .switchIfEmpty(Mono.defer(() -> attempt == 0
+                    ? finishClose(session, now, 1, publishEvent).thenReturn(false) : Mono.just(false)))
+                .then();
+        }));
     }
+
+    protected long getCloseWip() { return CLOSE_WIP.get(this); }
 
     protected final Mono<Void> closeSession(DeviceSession session) {
-        DeviceSessionRef ref = localSessions.get(session.getDeviceId());
-        return closeSession(session, ref == null ? null : ref.owner(session));
-    }
-
-    private Mono<Void> closeSession(DeviceSession session, DeviceStateSnapshot owner) {
-        //同时离线数量太大
-        if (CLOSE_WIP.incrementAndGet(this) > sessionCloseConcurrency) {
-            if (closeSink.tryEmitNext(new PendingClose(session, owner)).isSuccess()) {
-                return Mono.empty();
-            }
-        }
-        return closeSession0(session, owner);
+        if (CLOSE_WIP.incrementAndGet(this) > sessionCloseConcurrency
+            && closeSink.tryEmitNext(new PendingClose(session)).isSuccess()) return Mono.empty();
+        return closeSession0(session);
     }
 
     protected final Mono<Long> removeLocalSession(String deviceId) {
@@ -622,19 +568,13 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         });
     }
 
-    private Mono<SessionClaim> doRegister(DeviceSession session, DeviceSession old) {
-        if (session.getOperator() == null) {
-            return Mono.just(new SessionClaim(null, false));
-        }
-        return session.getOperator().getStateSnapshot()
-            .defaultIfEmpty(new DeviceStateSnapshot(org.jetlinks.core.device.DeviceState.unknown, null, 0, 0, null, null))
-            .flatMap(expected ->
-            (old != null && old.isAlive() ? Reactors.ALWAYS_TRUE : remoteSessionIsAlive(session.getDeviceId()))
-                .flatMap(alive -> session.getOperator()
-                .claimSession(getCurrentServerId(), session.getId(),
-                    session.getClientAddress().map(InetSocketAddress::toString).orElse(null),
-                    alive ? -1 : session.connectTime(), session.connectTime(), expected)
-                .map(owner -> new SessionClaim(owner, alive))));
+    private Mono<Boolean> doRegister(DeviceSession session, DeviceSession old) {
+        if (session.getOperator() == null) return Reactors.ALWAYS_FALSE;
+        return (old != null && old.isAlive() ? Reactors.ALWAYS_TRUE : remoteSessionIsAlive(session.getDeviceId()))
+            .flatMap(alive -> session.getOperator().online(getCurrentServerId(),
+                session.getClientAddress().map(InetSocketAddress::toString).orElse(null),
+                alive ? -1 : session.connectTime())
+                .flatMap(accepted -> accepted ? Mono.just(alive) : Mono.empty()));
     }
 
     protected Mono<Void> fireEvent(DeviceSessionEvent event) {
@@ -654,50 +594,20 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
 
     protected Mono<Boolean> doInit(String deviceId) {
         DeviceSessionRef ref = localSessions.get(deviceId);
-
-        DeviceSession session;
-        DeviceOperator device;
-        if (ref != null && (session = ref.loaded) != null && (device = ref.loaded.getOperator()) != null) {
-            DeviceStateSnapshot owner = ref.owner(session);
-            return owner == null ? Reactors.ALWAYS_FALSE : device.confirmSession(owner).defaultIfEmpty(false);
-        }
-        return Mono.empty();
+        if (ref == null || ref.isDisposed()) return Reactors.ALWAYS_FALSE;
+        DeviceSession session = ref.loaded;
+        // 等待已有注册完成，失败候选不能留下“仍有连接”的假事实。
+        Mono<DeviceSession> current = session == null ? ref.ref().onErrorResume(ignored -> Mono.empty()) : Mono.just(session);
+        return current.flatMap(active -> active.isAliveAsync().flatMap(alive -> alive && active.getOperator() != null
+            ? syncConnectionInfo(active.getOperator(), active) : Reactors.ALWAYS_FALSE)).defaultIfEmpty(false);
     }
 
     protected Mono<Long> removeFromCluster(String deviceId) {
         DeviceSessionRef ref = localSessions.remove(deviceId);
-        if (ref != null) {
-            ref.dispose();
-            DeviceSession session = ref.loaded;
-            if (session != null) {
-                session.close();
-                if (session.getOperator() == null) {
-                    return Reactors.ALWAYS_ONE_LONG;
-                }
-                long now = System.currentTimeMillis();
-                return session
-                    .getOperator()
-                    .getConnectionServerId()
-                    .map(getCurrentServerId()::equals)
-                    .defaultIfEmpty(false)
-                    .flatMap(sameServer -> {
-                        //又上线了?
-                        if (localSessions.containsKey(deviceId)) {
-                            return Mono.empty();
-                        }
-                        if (sameServer) {
-                            DeviceStateSnapshot owner = ref.owner(session);
-                            return owner == null ? Mono.empty()
-                                : session.getOperator().offline(owner).defaultIfEmpty(false)
-                                    .flatMap(accepted -> accepted ? fireEvent(DeviceSessionEvent.of(
-                                        now, DeviceSessionEvent.Type.unregister, session, false)) : Mono.empty());
-                        }
-                        return fireEvent(DeviceSessionEvent.of(now, DeviceSessionEvent.Type.unregister, session, true));
-                    })
-                    .thenReturn(1L);
-            }
-        }
-        return Reactors.ALWAYS_ZERO_LONG;
+        if (ref == null) return Reactors.ALWAYS_ZERO_LONG;
+        ref.dispose();
+        DeviceSession session = ref.loaded;
+        return session == null ? Reactors.ALWAYS_ZERO_LONG : closeSession(session).thenReturn(1L);
     }
 
     @Override
@@ -729,15 +639,6 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         return new DeviceSessionRef(deviceId, manager, ref);
     }
 
-    protected DeviceSessionRef newDeviceSessionRef(String deviceId, AbstractDeviceSessionManager manager,
-                                                   DeviceSession session, DeviceStateSnapshot owner) {
-        DeviceSessionRef ref = newDeviceSessionRef(deviceId, manager, session);
-        ref.binding = new SessionClaimBinding(session, owner);
-        return ref;
-    }
-
-    private record SessionClaimBinding(DeviceSession session, DeviceStateSnapshot owner) { }
-
     protected static class DeviceSessionRef implements Disposable {
         @SuppressWarnings("rawtypes")
         private final static AtomicReferenceFieldUpdater<DeviceSessionRef, Mono> LOADER
@@ -755,14 +656,6 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         private final static AtomicReferenceFieldUpdater<DeviceSessionRef, DeviceSession> LOADED
             = AtomicReferenceFieldUpdater.newUpdater(DeviceSessionRef.class, DeviceSession.class, "loaded");
         public volatile DeviceSession loaded;
-        private volatile SessionClaimBinding binding;
-
-        /** 只能取得指定真实会话的既有所有权，替换期间不能错配到下一会话。 */
-        public DeviceStateSnapshot owner(DeviceSession session) {
-            SessionClaimBinding current = binding;
-            return current != null && current.session() == session ? current.owner() : null;
-        }
-
         private volatile Set<String> children;
 
         private final Disposable.Swap disposable = Disposables.swap();
@@ -819,77 +712,57 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                     if (ref.loaded != session) session.close();
                     return ref.ref();
                 }
-                SessionClaimBinding current = binding;
-                if (current != null && current.session() == session)
-                    return manager.compute(deviceId, Mono.just(session), Mono::just)
-                        .doOnNext(accepted -> { if (accepted != session) session.close(); });
+                if (session == loaded && session.isAlive())
+                    return manager.compute(deviceId, Mono.just(session), Mono::just);
                 session.close();
                 return Mono.empty();
             }
             DeviceSession old = this.loaded;
-            DeviceStateSnapshot currentOwner = owner(old);
-            if (old != null && !old.isChanged(session) && currentOwner != null)
-                return manager.handleSessionCompute0(old, session, currentOwner)
-                    .doOnNext(next -> binding = new SessionClaimBinding(next, currentOwner));
-            return manager.doRegister(session, old).doOnError(error -> { if (session != old) session.close(); })
-                .map(java.util.Optional::of)
-                .defaultIfEmpty(java.util.Optional.empty()).flatMap(result -> {
-                    if (result.isEmpty()) {
-                        session.close();
-                        return Mono.justOrEmpty(old);
-                    }
-                    SessionClaim claim = result.get();
-                    return manager.handleSessionCompute0(old, session, claim.owner())
-                        .switchIfEmpty(Mono.error(new IllegalStateException("session registration hook declined")))
-                        .flatMap(next -> {
-                            if (isDisposed() || manager.localSessions.get(deviceId) != this)
-                                return Mono.error(new java.util.ConcurrentModificationException("session ref changed before publication"));
-                            binding = new SessionClaimBinding(next, claim.owner());
-                            LOADED.set(this, next);
-                            handleParent(next, (s, parent) -> parent.children().add(s.getDeviceId()));
-                            if (next.isWrapFrom(ChildrenDeviceSession.class))
-                                next.unwrap(ChildrenDeviceSession.class).doOnParentChanged(this::handleParentChanged);
-                            Mono<Void> registered = old == null && claim.owner() != null
-                                ? manager.fireEvent(DeviceSessionEvent.of(next.connectTime(), DeviceSessionEvent.Type.register,
-                                    next, claim.clusterExists())) : Mono.empty();
-                            return registered.thenReturn(next).doOnNext(accepted -> {
-                                if (old != null && old != accepted) {
-                                    try { old.close(); }
-                                    catch (Throwable error) { log.warn("close replaced session [{}] error", deviceId, error); }
-                                }
-                            });
-                        }).onErrorResume(error -> rollbackClaim(old, currentOwner, session, claim.owner())
-                            .then(Mono.error(error)));
-                });
+            Mono<Boolean> registration = old != null && !old.isChanged(session)
+                ? Reactors.ALWAYS_TRUE : manager.doRegister(session, old);
+            return registration.doOnError(error -> { if (session != old) session.close(); })
+                .flatMap(clusterExists -> Mono.defer(() -> {
+                    if (isDisposed() || manager.localSessions.get(deviceId) != this)
+                        return Mono.error(new java.util.ConcurrentModificationException("session ref changed before initialization"));
+                    return manager.handleSessionCompute0(old, session);
+                })
+                    .switchIfEmpty(Mono.error(new IllegalStateException("session registration hook declined")))
+                    .flatMap(next -> {
+                        if (isDisposed() || manager.localSessions.get(deviceId) != this)
+                            return Mono.error(new java.util.ConcurrentModificationException("session ref changed before publication"));
+                        LOADED.set(this, next);
+                        handleParent(next, (s, parent) -> parent.children().add(s.getDeviceId()));
+                        if (next.isWrapFrom(ChildrenDeviceSession.class))
+                            next.unwrap(ChildrenDeviceSession.class).doOnParentChanged(this::handleParentChanged);
+                        Mono<Void> registered = old == null && next.getOperator() != null
+                            ? manager.fireEvent(DeviceSessionEvent.of(next.connectTime(), DeviceSessionEvent.Type.register,
+                                next, clusterExists)) : Mono.empty();
+                        return registered.thenReturn(next).doOnNext(accepted -> {
+                            if (old != null && old != accepted) {
+                                try { old.close(); } catch (Throwable error) { log.warn("close replaced session [{}] error", deviceId, error); }
+                            }
+                        });
+                    }).onErrorResume(error -> cleanupRejected(old, session).then(Mono.error(error))))
+                .switchIfEmpty(Mono.defer(() -> {
+                    if (session != old) session.close();
+                    return Mono.justOrEmpty(old);
+                }));
         }
 
-        private Mono<Void> rollbackClaim(DeviceSession old, DeviceStateSnapshot oldOwner,
-                                          DeviceSession candidate, DeviceStateSnapshot claimedOwner) {
+        private Mono<Void> cleanupRejected(DeviceSession old, DeviceSession candidate) {
+            if (candidate != old) candidate.close();
             boolean retained = !isDisposed() && manager.localSessions.get(deviceId) == this;
-            if (retained) {
+            if (retained && old != null && old.isAlive()) {
                 LOADED.set(this, old);
-                binding = old == null ? null : new SessionClaimBinding(old, oldOwner);
-                handleParent(candidate, (s, parent) -> parent.removeChild(s.getDeviceId()));
-                if (old != null) handleParent(old, (s, parent) -> parent.children().add(s.getDeviceId()));
+                return old.getOperator() == null ? Mono.empty()
+                    : manager.syncConnectionInfo(old.getOperator(), old).then();
             }
-            Mono<Void> cleanup = Mono.empty();
-            if (claimedOwner != null) {
-                cleanup = candidate.getOperator().offline(claimedOwner).then();
-                if (retained && old != null && old.getOperator() != null && old.isAlive()) {
-                    long since = oldOwner == null || oldOwner.getValueSince() == null ? -1 : oldOwner.getValueSince();
-                    cleanup = old.getOperator().claimSession(manager.getCurrentServerId(), old.getId(),
-                            old.getClientAddress().map(InetSocketAddress::toString).orElse(null), since,
-                            old.connectTime(), claimedOwner)
-                        .switchIfEmpty(candidate.getOperator().offline(claimedOwner).then(Mono.empty()))
-                        .flatMap(restored -> {
-                            if (isDisposed() || manager.localSessions.get(deviceId) != this)
-                                return old.getOperator().offline(restored).then();
-                            binding = new SessionClaimBinding(old, restored);
-                            return Mono.<Void>empty();
-                        }).then();
-                }
+            if (retained) {
+                LOADED.set(this, null);
+                manager.localSessions.remove(deviceId, this);
             }
-            return cleanup.doFinally(ignored -> { if (candidate != old) candidate.close(); });
+            return candidate.getOperator() == null ? Mono.empty()
+                : manager.finishClose(candidate, System.currentTimeMillis(), 0, false);
         }
 
         protected Mono<Long> close(Predicate<DeviceSession> test) {
@@ -945,7 +818,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 }
                 boolean removed = manager.localSessions.remove(deviceId, this);
                 if (removed) {
-                    DeviceSession loaded = LOADED.getAndSet(this, null);
+                    DeviceSession loaded = this.loaded;
                     if (loaded != null) {
                         return doClose(loaded);
                     }
@@ -960,7 +833,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             //移除上级设备的子设备信息
             handleParent(session, (s, ref) -> ref.removeChild(s.getDeviceId()));
             return manager
-                .closeSession(session, owner(session))
+                .closeSession(session)
                 .then(checkChildren())
                 .then(Reactors.ALWAYS_ONE_LONG);
         }

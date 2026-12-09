@@ -40,11 +40,10 @@ public class InMemoryConfigStorage implements ConfigStorage {
             if (!updates.containsKey(key)) throw new IllegalArgumentException("comparison key missing from update");
             updates.forEach((name, value) -> {
                 java.util.Objects.requireNonNull(name, "atomic update key");
-                java.util.Objects.requireNonNull(value, "atomic update value");
             });
             synchronized (storage) {
                 if (!java.util.Objects.equals(storage.get(key), expected)) return false;
-                storage.putAll(updates);
+                updates.forEach((name, value) -> { if (value == null) storage.remove(name); else storage.put(name, value); });
                 return true;
             }
         });

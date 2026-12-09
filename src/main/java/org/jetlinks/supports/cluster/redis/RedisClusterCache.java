@@ -16,7 +16,7 @@ public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
     private static final java.nio.ByteBuffer COMPARE_AND_SET = java.nio.ByteBuffer.wrap((
         "local old=redis.call('HGET',KEYS[1],ARGV[1]); "
             + "if (ARGV[2]=='0' and old) or (ARGV[2]=='1' and old~=ARGV[3]) then return 0 end; "
-            + "for i=4,#ARGV,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end; return 1"
+            + "for i=4,#ARGV,3 do if ARGV[i+1]=='0' then redis.call('HDEL',KEYS[1],ARGV[i]) else redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+2]) end end; return 1"
     ).getBytes(java.nio.charset.StandardCharsets.UTF_8)).asReadOnlyBuffer();
     private static final java.nio.ByteBuffer CONDITIONAL_CLEAR_EXCEPT = java.nio.ByteBuffer.wrap((
         "local old=redis.call('HGET',KEYS[1],ARGV[1]); "
@@ -112,7 +112,8 @@ public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
             args.add(expected == null ? java.nio.ByteBuffer.allocate(0) : value.write(expected));
             updates.forEach((k, v) -> {
                 args.add(field.write(k));
-                args.add(value.write(Objects.requireNonNull(v, "atomic update value")));
+                args.add(java.nio.ByteBuffer.wrap(new byte[]{v == null ? (byte) '0' : (byte) '1'}));
+                args.add(v == null ? java.nio.ByteBuffer.allocate(0) : value.write(v));
             });
             return redis.execute(connection -> connection.scriptingCommands().<Long>eval(
                 COMPARE_AND_SET.duplicate(), org.springframework.data.redis.connection.ReturnType.INTEGER,

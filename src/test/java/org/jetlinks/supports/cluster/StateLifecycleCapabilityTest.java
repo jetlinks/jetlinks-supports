@@ -55,8 +55,8 @@ public class StateLifecycleCapabilityTest {
             assertEquals(Byte.valueOf(DeviceState.noActive), device.getState().block());
             var disabled = device.getStateSnapshot().block();
             device.putState(DeviceState.offline).block();
-            var rebuilt = device.claimSession("new-node", "new-session", null, -1, 1000,
-                device.getStateSnapshot().block()).block();
+            device.online("new-node", "new-session").block();
+            var rebuilt = device.getStateSnapshot().block();
             assertFalse(storage.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
                 com.alibaba.fastjson.JSON.toJSONString(disabled),
                 java.util.List.of(DefaultDeviceOperator.STATE_SNAPSHOT, "state")).block());
