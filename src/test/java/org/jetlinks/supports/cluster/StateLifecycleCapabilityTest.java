@@ -1,6 +1,7 @@
 package org.jetlinks.supports.cluster;
 
 import org.jetlinks.core.Value;
+import org.jetlinks.core.utils.json.ObjectMappers;
 import org.jetlinks.core.defaults.DefaultDeviceOperator;
 import org.jetlinks.core.device.DeviceOperator;
 import org.jetlinks.core.device.DeviceState;
@@ -79,15 +80,18 @@ public class StateLifecycleCapabilityTest {
                 broker, registry, DeviceMessageSenderInterceptor.DO_NOTING, ignored -> Mono.just(DeviceState.online));
             storage.setConfig("protocol", "test").block();
             device.online("node", "session").block();
+            storage.setConfig(DefaultDeviceOperator.STATE_SNAPSHOT,
+                "{\"revision\":30,\"state\":1,\"timestamp\":20,\"valueSince\":10}").block();
             registry.unregisterOperator(device).block();
             assertEquals(DeviceState.noActive, storage.getConfig("state").block().as(Byte.class).byteValue());
             assertEquals(Byte.valueOf(DeviceState.noActive), device.getState().block());
             var disabled = device.getStateSnapshot().block();
+            assertEquals(31, disabled.getRevision());
             device.putState(DeviceState.offline).block();
             device.online("new-node", "new-session").block();
             var rebuilt = device.getStateSnapshot().block();
             assertFalse(storage.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
-                com.alibaba.fastjson.JSON.toJSONString(disabled),
+                ObjectMappers.toJsonString(disabled),
                 java.util.List.of(DefaultDeviceOperator.STATE_SNAPSHOT, "state")).block());
             assertEquals(Byte.valueOf(DeviceState.online), device.getState().block());
             assertEquals(rebuilt.getRevision(), device.getStateSnapshot().block().getRevision());

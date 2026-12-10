@@ -4,6 +4,7 @@ import org.jetlinks.core.defaults.DefaultDeviceOperator;
 import org.jetlinks.core.device.DeviceOperator;
 import org.jetlinks.core.device.DeviceState;
 import org.jetlinks.core.device.DeviceStateSnapshot;
+import org.jetlinks.core.utils.json.ObjectMappers;
 import org.jetlinks.core.device.StandaloneDeviceMessageBroker;
 import org.jetlinks.core.message.interceptor.DeviceMessageSenderInterceptor;
 import org.jetlinks.supports.config.ClusterConfigStorage;
@@ -39,8 +40,12 @@ public class RedisDeviceStateSnapshotTest {
         try {
             DeviceOperator a = operator(first);
             DeviceOperator b = operator(second);
+            first.setConfig("state", DeviceState.offline).block();
+            first.setConfig(DefaultDeviceOperator.STATE_SNAPSHOT,
+                "{\"revision\":0,\"state\":-1,\"timestamp\":10,\"valueSince\":5}").block();
             a.offline().block();
             Long start = a.getStateSnapshot().block().getValueSince();
+            assertEquals(Long.valueOf(5), start);
             Flux.range(0, 64).flatMap(i -> (i % 2 == 0 ? a : b).offline().subscribeOn(Schedulers.parallel()), 8).blockLast();
             DeviceStateSnapshot result = b.getStateSnapshot().block();
             assertEquals(start, result.getValueSince());
@@ -60,14 +65,14 @@ public class RedisDeviceStateSnapshotTest {
             first.setConfig("productId", "product").block();
             b.online("new-node", "new-session").block();
             assertFalse(first.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
-                com.alibaba.fastjson.JSON.toJSONString(disabled), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state")).block());
+                ObjectMappers.toJsonString(disabled), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state")).block());
             assertEquals("product", second.getConfig("productId").block().asString());
             assertEquals("new-node", b.getConnectionServerId().block());
             a.putState(DeviceState.noActive).block();
             disabled = a.getStateSnapshot().block();
             long disabledRevision = disabled.getRevision();
             assertTrue(first.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
-                com.alibaba.fastjson.JSON.toJSONString(disabled), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state")).block());
+                ObjectMappers.toJsonString(disabled), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state")).block());
             assertNull(second.getConfig("productId").block());
             assertEquals(DeviceState.noActive, b.getState().block().byteValue());
             b.online("server", "session").block();

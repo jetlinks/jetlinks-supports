@@ -16,6 +16,7 @@ import org.jetlinks.core.device.DevicePrincipalManager;
 import org.jetlinks.core.principal.Principal;
 import org.jetlinks.core.message.interceptor.DeviceMessageSenderInterceptor;
 import org.jetlinks.core.things.ThingRpcSupportChain;
+import org.jetlinks.core.utils.json.ObjectMappers;
 import org.jetlinks.supports.config.ClusterConfigStorageManager;
 import org.jetlinks.supports.config.CacheNotify;
 import org.jetlinks.supports.config.ConfigStorageCacheNotifier;
@@ -613,7 +614,7 @@ public class ClusterDeviceRegistry implements DeviceRegistry, Disposable {
                                 if (snapshot.getState() != org.jetlinks.core.device.DeviceState.noActive)
                                     return Mono.error(new java.util.ConcurrentModificationException("device connection changed during unregister"));
                                 return storage.clearExcept(DefaultDeviceOperator.STATE_SNAPSHOT,
-                                    com.alibaba.fastjson.JSON.toJSONString(snapshot), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state"))
+                                    ObjectMappers.toJsonString(snapshot), Arrays.asList(DefaultDeviceOperator.STATE_SNAPSHOT, "state"))
                                     .flatMap(cleared -> cleared ? Mono.just(true)
                                         : Mono.error(new java.util.ConcurrentModificationException("device connection changed during unregister")));
                             });
