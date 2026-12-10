@@ -131,6 +131,59 @@ public class DeviceSessionShutdownTest {
         }
     }
 
+    @Test public void frequentTwoNodeConnectionsKeepOnePeriodUntilTheLastClose() {
+        try (Fixture fixture = new Fixture()) {
+            long connectedAt = System.currentTimeMillis() - 100_000;
+            long revision = fixture.device.getStateSnapshot().block().getRevision();
+            for (int cycle = 0; cycle < 200; cycle++) {
+                DeviceSession first = fixture.one.connect(fixture.device, connectedAt + cycle);
+                DeviceSession second = fixture.two.connect(fixture.device, connectedAt + cycle + 1);
+                var online = fixture.device.getStateSnapshot().block();
+                assertEquals(DeviceState.online, online.getState());
+                assertEquals(Long.valueOf(connectedAt + cycle), online.getValueSince());
+                assertTrue(online.getRevision() > revision);
+                fixture.one.remove("device", true).block();
+                assertEquals(Byte.valueOf(DeviceState.online), fixture.device.getState().block());
+                assertEquals(online.getValueSince(), fixture.device.getStateSnapshot().block().getValueSince());
+                fixture.two.remove("device", true).block();
+                var offline = fixture.device.getStateSnapshot().block();
+                assertEquals(DeviceState.offline, offline.getState());
+                assertTrue(offline.getValueSince() >= connectedAt + cycle);
+                assertTrue(offline.getRevision() > online.getRevision());
+                assertFalse(first.isAlive());
+                assertFalse(second.isAlive());
+                revision = offline.getRevision();
+            }
+            assertEquals(Long.valueOf(0), fixture.one.totalSessions(true).block());
+            assertEquals(Long.valueOf(0), fixture.two.totalSessions(true).block());
+        }
+    }
+
+    @Test public void rollingNodeRestartsPreserveThePeriodWhileAPeerRemainsConnected() {
+        try (Fixture fixture = new Fixture()) {
+            DeviceSession first = fixture.one.connect(fixture.device, 1000);
+            DeviceSession second = fixture.two.connect(fixture.device, 2000);
+            Long since = fixture.device.getStateSnapshot().block().getValueSince();
+            fixture.one.shutdownConnection(first);
+            fixture.one = new ClosingManager(rpc("one", "two", () -> fixture.two));
+            fixture.one.init();
+            DeviceSession replacement = fixture.one.connect(fixture.device, 3000);
+            assertEquals(since, fixture.device.getStateSnapshot().block().getValueSince());
+            fixture.two.shutdownConnection(second);
+            assertEquals(Byte.valueOf(DeviceState.online), fixture.device.getState().block());
+            assertEquals("one", fixture.device.getConnectionServerId().block());
+            fixture.two = new ClosingManager(rpc("two", "one", () -> fixture.one));
+            fixture.two.init();
+            fixture.two.connect(fixture.device, 4000);
+            assertEquals(since, fixture.device.getStateSnapshot().block().getValueSince());
+            fixture.one.remove("device", true).block();
+            assertFalse(replacement.isAlive());
+            assertEquals(Byte.valueOf(DeviceState.online), fixture.device.getState().block());
+            fixture.two.remove("device", true).block();
+            assertEquals(Byte.valueOf(DeviceState.offline), fixture.device.getState().block());
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final DeviceOperator device;
         ClosingManager one;

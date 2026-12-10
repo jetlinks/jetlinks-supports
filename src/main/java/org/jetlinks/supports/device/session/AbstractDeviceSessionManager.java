@@ -528,6 +528,9 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 .flatMap(alive -> {
             if (alive)
                 return publishEvent ? fireEvent(DeviceSessionEvent.of(now, DeviceSessionEvent.Type.unregister, session, true)) : Mono.empty();
+            // 迟到的连接关闭不能覆盖注销留下的禁用事实。
+            if (before.getState() == DeviceState.noActive)
+                return publishEvent ? fireEvent(DeviceSessionEvent.of(now, DeviceSessionEvent.Type.unregister, session, false)) : Mono.empty();
             return device.compareAndSetState(before.getRevision(), DeviceState.offline, now)
                 .map(ignored -> true)
                 .onErrorResume(UnsupportedOperationException.class, ignored -> device.offline())

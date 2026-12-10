@@ -199,6 +199,54 @@ public class SessionOwnershipTest {
         assertTrue(closedA.get());assertTrue(closedB.get());assertEquals(DeviceState.offline,d.getState().block().byteValue());
         assertEquals(since,d.getStateSnapshot().block().getValueSince());assertEquals(2,b.probes);
     }
+    @Test public void queuedClosePreservesAnAlreadyDisabledDevice() {
+        Manager manager = new Manager();
+        InMemoryConfigStorage storage = new InMemoryConfigStorage();
+        DeviceOperator device = operator(storage);
+        manager.install(session(device));
+        manager.setSessionCloseConcurrency(0);
+        manager.remove("device", true).block();
+        device.putState(DeviceState.noActive).block();
+        DeviceStateSnapshot disabled = device.getStateSnapshot().block();
+        manager.drain();
+        DeviceStateSnapshot after = device.getStateSnapshot().block();
+        assertEquals(DeviceState.noActive, after.getState());
+        assertEquals(disabled.getRevision(), after.getRevision());
+        assertEquals(disabled.getValueSince(), after.getValueSince());
+        assertNull(storage.getConfig("offlineTime").block());
+        assertEquals(2, manager.events.size());
+        DeviceSessionEvent event = manager.events.get(1);
+        assertEquals(DeviceSessionEvent.Type.unregister, event.getType());
+        assertFalse(event.isClusterExists());
+        assertEquals(0, manager.getCloseWip());
+    }
+
+    @Test public void disableDuringLastCloseProbeSurvivesTheConflictRecheck() {
+        Manager manager = new Manager();
+        DeviceOperator device = operator();
+        manager.install(session(device));
+        Sinks.One<Boolean> probe = Sinks.one();
+        manager.probe = () -> manager.probes == 1 ? probe.asMono() : Mono.just(false);
+        AtomicReference<Long> removed = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        manager.remove("device", true).subscribe(removed::set, failure::set);
+        assertNull(removed.get());
+        device.putState(DeviceState.noActive).block();
+        DeviceStateSnapshot disabled = device.getStateSnapshot().block();
+        probe.tryEmitValue(false);
+        assertNull(failure.get());
+        assertEquals(Long.valueOf(1), removed.get());
+        assertEquals(2, manager.probes);
+        DeviceStateSnapshot after = device.getStateSnapshot().block();
+        assertEquals(DeviceState.noActive, after.getState());
+        assertEquals(disabled.getRevision(), after.getRevision());
+        assertEquals(disabled.getValueSince(), after.getValueSince());
+        assertEquals(2, manager.events.size());
+        assertEquals(DeviceSessionEvent.Type.unregister, manager.events.get(1).getType());
+        assertFalse(manager.events.get(1).isClusterExists());
+        assertEquals(0, manager.getCloseWip());
+    }
+
     private static class Manager extends LocalDeviceSessionManager {
         final List<DeviceSessionEvent> events=new ArrayList<>();boolean failHook;int probes;int hooks;
         Mono<DeviceSession> pendingHook;
