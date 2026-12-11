@@ -57,6 +57,28 @@ public abstract class AbstractLocalCache<K, V> implements ClusterCache<K, V> {
 
     protected abstract Mono<Void> onClear();
 
+    @Override
+    public boolean supportsAtomicUpdates() {
+        return clusterCache.supportsAtomicUpdates();
+    }
+
+    @Override
+    public Mono<Boolean> clearExcept(K key, V expected, Collection<K> retainedKeys) {
+        return clusterCache.clearExcept(key, expected, retainedKeys).flatMap(cleared -> {
+            cache.invalidateAll();
+            return cleared ? onClear().thenReturn(true) : Mono.just(false);
+        });
+    }
+
+    @Override
+    public Mono<Boolean> compareAndSet(K key, V expected, Map<? extends K, ? extends V> updates) {
+        return clusterCache.compareAndSet(key, expected, updates)
+            .flatMap(changed -> {
+                updates.keySet().forEach(cache::invalidate);
+                return changed ? onRemove(updates.keySet()).thenReturn(true) : Mono.just(false);
+            });
+    }
+
     public static final Object NULL_VALUE = new Object();
 
     @Override

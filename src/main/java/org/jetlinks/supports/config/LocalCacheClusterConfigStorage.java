@@ -267,6 +267,30 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     }
 
     @Override
+    public boolean supportsAtomicUpdates() {
+        return clusterCache.supportsAtomicUpdates();
+    }
+
+    @Override
+    public Mono<Boolean> clearExcept(String key, Object expected, Collection<String> retainedKeys) {
+        return clusterCache.clearExcept(key, expected, retainedKeys).flatMap(cleared -> {
+            caches.clear();
+            return cleared ? notify(CacheNotify.expiresAll(id)).thenReturn(true) : Mono.just(false);
+        });
+    }
+
+    @Override
+    public Mono<Boolean> compareAndSet(String key, Object expected, Map<String, Object> updates) {
+        return clusterCache.compareAndSet(key, expected, updates)
+            .flatMap(changed -> {
+                updates.keySet().forEach(caches::remove);
+                return changed
+                    ? notify(CacheNotify.expires(id, updates.keySet())).thenReturn(true)
+                    : Mono.just(false);
+            });
+    }
+
+    @Override
     public Mono<Boolean> setConfigs(Map<String, Object> values) {
         if (CollectionUtils.isEmpty(values)) {
             return Reactors.ALWAYS_TRUE;
