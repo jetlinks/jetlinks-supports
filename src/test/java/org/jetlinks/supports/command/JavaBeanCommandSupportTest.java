@@ -10,6 +10,7 @@ import lombok.ToString;
 import org.hibernate.validator.constraints.Range;
 import org.jetlinks.core.annotation.command.CommandHandler;
 import org.jetlinks.core.annotation.command.FunctionSemantics;
+import org.jetlinks.core.annotation.command.OperationSemantics;
 import org.jetlinks.core.annotation.Attr;
 import org.jetlinks.core.annotation.Expands;
 import org.jetlinks.core.annotation.GraphSubject;
@@ -170,6 +171,32 @@ public class JavaBeanCommandSupportTest {
     public static class ReferencedPresentationConflict {
         @CommandHandler(ReadCommand.class) @CommandPresentation(primary = false)
         public String referenced() { return "read"; }
+    }
+
+    public interface Submission {
+        @OperationSemantics(operationIdParameter = "requestId", durableIdempotency = true,
+            completion = OperationSemantics.Completion.accepted)
+        String submit(String requestId);
+    }
+
+    public static class SubmissionHandler implements Submission {
+        @Override
+        @CommandHandler
+        public String submit(String requestId) { return requestId; }
+    }
+
+    @Test
+    public void inheritedOperationContractSurvivesMetadataCodec() {
+        var codec = JetLinksDeviceMetadataCodec.getInstance();
+        new JavaBeanCommandSupport(new SubmissionHandler()).getCommandMetadata("submit")
+            .map(metadata -> codec.doDecode("{\"functions\":[" + metadata.toJson() + "]}"))
+            .flatMap(codec::encode).flatMap(codec::decode)
+            .as(StepVerifier::create).assertNext(model -> {
+                var function = model.getFunctions().get(0);
+                org.junit.Assert.assertEquals("requestId", function.getInputs().get(0).getId());
+                org.junit.Assert.assertEquals(Map.of("operationIdParameter", "requestId", "durableIdempotency", true,
+                    "completion", "accepted", "resultMode", "value"), function.getExpands().get("operationProtocol"));
+            }).verifyComplete();
     }
 
     @Test
