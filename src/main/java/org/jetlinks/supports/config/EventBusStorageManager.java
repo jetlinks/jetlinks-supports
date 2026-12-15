@@ -19,6 +19,7 @@ import reactor.core.Disposable;
 import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.MonoSink;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
@@ -51,6 +52,34 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
     final ConcurrentMap<String, LocalCacheClusterConfigStorage> cache;
 
     private final Disposable.Composite disposable = Disposables.composite();
+    // 映射失效后旧读者仍可在途，不能只遍历当前 cache 关闭加载。
+    private final Set<Disposable> loads = ConcurrentHashMap.newKeySet();
+
+    void track(Disposable load) {
+        loads.add(load);
+        if (disposable.isDisposed()) {
+            load.dispose();
+        }
+        if (load.isDisposed()) {
+            loads.remove(load);
+        }
+    }
+
+    void untrack(Disposable load) {
+        loads.remove(load);
+    }
+
+    @Override
+    public boolean isDisposed() {
+        return disposable.isDisposed();
+    }
+
+    // 批读由调用方订阅，只登记关闭信号。正常完成或调用方取消时立即解除登记。
+    void onClose(MonoSink<?> sink) {
+        Disposable close = () -> sink.error(new IllegalStateException("Config storage manager closed"));
+        track(close);
+        sink.onDispose(() -> untrack(close));
+    }
 
     private ObjectName registeredName;
 
@@ -203,6 +232,8 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
     @Override
     public synchronized void dispose() {
         disposable.dispose();
+        loads.forEach(Disposable::dispose);
+        cache.clear();
         cacheNotifyListeners.clear();
         if (registeredName != null) {
             try {
@@ -227,10 +258,15 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
     @Override
     @SneakyThrows
     public Mono<ConfigStorage> getStorage(String id) {
-        if (CLUSTER_SUBSCRIBER.compareAndSet(false, true)) {
+        if (!isDisposed() && CLUSTER_SUBSCRIBER.compareAndSet(false, true)) {
             disposable.add(subscribeCluster());
         }
-        return Mono.fromSupplier(() -> cache.computeIfAbsent(id, storageBuilder));
+        return Mono.fromSupplier(() -> {
+            if (isDisposed()) {
+                throw new IllegalStateException("Config storage manager closed");
+            }
+            return cache.computeIfAbsent(id, storageBuilder);
+        });
     }
 
     class ConfigStorageManagerMbeanImpl implements ConfigStorageManagerMbean {

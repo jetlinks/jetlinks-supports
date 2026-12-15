@@ -6,8 +6,10 @@ import org.jetlinks.supports.event.InternalEventBus;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.test.StepVerifier;
 
 import javax.management.MBeanInfo;
 import javax.management.MBeanServer;
@@ -16,6 +18,7 @@ import javax.management.ObjectName;
 import javax.management.StandardMBean;
 import javax.management.openmbean.CompositeData;
 import java.lang.management.ManagementFactory;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
@@ -51,6 +54,62 @@ public class ConfigStorageMonitorTest {
     }
 
     @Test
+    public void closeStopsDetachedAndCurrentLoadsAndRejectsRetries() {
+        Sinks.One<Object> detached = Sinks.one();
+        Sinks.One<Object> current = Sinks.one();
+        when(clusterCache.get("key")).thenReturn(detached.asMono(), current.asMono());
+        java.util.concurrent.CompletableFuture<?> first = storage.getConfig("key").toFuture();
+        storage.clearLocalCache(CacheNotify.expires("test", java.util.Collections.singleton("key")));
+        java.util.concurrent.CompletableFuture<?> next = storage.getConfig("key").toFuture();
+        manager.dispose();
+        assertTrue(first.isCompletedExceptionally());
+        assertTrue(next.isCompletedExceptionally());
+        assertEquals(0, detached.currentSubscriberCount());
+        assertEquals(0, current.currentSubscriberCount());
+        assertTrue(storage.getConfig("key").toFuture().isCompletedExceptionally());
+        verify(clusterCache, times(2)).get("key");
+    }
+
+    @Test
+    public void closingFromFirstReaderDoesNotStrandReaderWaitingForDemand() {
+        Sinks.One<Object> source = Sinks.one();
+        when(clusterCache.get("key")).thenReturn(source.asMono());
+        var first = storage.getConfig("key").doOnNext(value -> manager.dispose()).toFuture();
+
+        StepVerifier.create(storage.getConfig("key"), 0)
+            .then(() -> assertEquals(Sinks.EmitResult.OK, source.tryEmitValue("loaded")))
+            .then(() -> assertTrue(manager.isDisposed()))
+            .thenRequest(1)
+            .assertNext(value -> {
+                assertEquals("loaded", value.get());
+                assertSame(first.getNow(null), value);
+            })
+            .expectComplete()
+            .verify(Duration.ofSeconds(2));
+        assertNull(entries.get("key").loading);
+        assertEquals(0, source.currentSubscriberCount());
+        verify(clusterCache).get("key");
+    }
+
+    @Test
+    public void closeCancelsBatchReadAndRejectsLateSubscriptions() {
+        Sinks.Empty<Void> source = Sinks.empty();
+        when(clusterCache.get(anyCollection())).thenReturn(source.asMono().thenMany(Flux.empty()));
+        var read = storage.getConfigs(Arrays.asList("a", "b"));
+        var first = read.toFuture();
+        var second = read.toFuture();
+        first.cancel(false);
+        assertEquals(1, source.currentSubscriberCount());
+        manager.dispose();
+        assertTrue(second.isCompletedExceptionally());
+        assertEquals(0, source.currentSubscriberCount());
+        assertTrue(read.toFuture().isCompletedExceptionally());
+        assertTrue(manager.getStorage("new").toFuture().isCompletedExceptionally());
+        verify(clusterCache, times(2)).get(anyCollection());
+        assertNull(entries.get("a").cached);
+    }
+
+    @Test
     public void countsIncludeNegativeExpiredAndLoadingEntriesWithoutReadingValues() {
         when(clusterCache.get("value")).thenReturn(Mono.just("secret"));
         when(clusterCache.get("missing")).thenReturn(Mono.empty());
@@ -60,7 +119,7 @@ public class ConfigStorageMonitorTest {
         storage.getConfig("value").block();
         storage.getConfig("missing").block();
         storage.getConfig("expired").block();
-        storage.getConfig("loading");
+        storage.getConfig("loading").toFuture();
         entries.get("expired").t = System.currentTimeMillis() - 120_000;
         manager.cache.put("empty", new LocalCacheClusterConfigStorage("empty", manager, clusterCache, -1, null));
         clearInvocations(clusterCache);
@@ -126,7 +185,7 @@ public class ConfigStorageMonitorTest {
         LocalCacheClusterConfigStorage.Cache entry = storage.new Cache("key");
         entries.put("key", entry);
         entry.setValue(entry.version, "secret");
-        entry.clear(entry.cached);
+        entry.ref = null;
 
         CompositeData info = mbean.inspect("test", 1)[0];
         assertEquals("unloaded", info.get("state"));

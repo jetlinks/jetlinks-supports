@@ -1,7 +1,6 @@
 package org.jetlinks.supports.config;
 
 import com.google.common.collect.Maps;
-import lombok.AllArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
@@ -12,13 +11,14 @@ import org.jetlinks.core.config.ConfigKey;
 import org.jetlinks.core.config.ConfigStorage;
 import org.jetlinks.core.device.DeviceConfigKey;
 import org.jetlinks.core.utils.Reactors;
-import org.reactivestreams.Subscription;
+import org.jetlinks.core.utils.RecyclerUtils;
 import org.springframework.util.CollectionUtils;
-import org.springframework.util.ConcurrentReferenceHashMap;
-import reactor.core.CoreSubscriber;
-import reactor.core.Scannable;
-import reactor.core.publisher.*;
+import reactor.core.publisher.BaseSubscriber;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.SignalType;
+import reactor.core.publisher.Sinks;
 import reactor.util.context.Context;
+import reactor.util.context.ContextView;
 
 import javax.annotation.Nonnull;
 import javax.management.openmbean.CompositeData;
@@ -30,15 +30,15 @@ import javax.management.openmbean.SimpleType;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
-import java.util.function.Function;
 
 @Slf4j
 public class LocalCacheClusterConfigStorage implements ConfigStorage {
-    private static final Map<Value, Value> shared = new ConcurrentReferenceHashMap<>(1024);
-
     private static final Set<String> sharedKey = ConcurrentHashMap.newKeySet();
 
     public static final Value NULL = Value.simple(null);
+
+    // 与业务加载器确认的空值区分。普通读取可以复用，指定了加载器的读取还需补查业务来源。
+    private static final Mono<Value> STORAGE_MISS = Mono.<Value>empty().hide();
 
     private static final Values EMPTY_VALUES = Values.of(Collections.emptyMap());
 
@@ -143,13 +143,19 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
     @Override
     public Mono<Value> getConfig(String key) {
-        return getConfig(key, Mono.empty());
+        return getConfig(key, null);
     }
 
     @Override
     public Mono<Value> getConfig(String key, Mono<Object> loader) {
-        return getOrCreateCache(key)
-            .getRef(loader);
+        Cache cache = caches.get(key);
+        if (cache != null) {
+            Mono<Value> hit = cache.getRef();
+            if (hit != null && (hit != STORAGE_MISS || loader == null)) {
+                return hit;
+            }
+        }
+        return Mono.deferContextual(ctx -> getOrCreateCache(key).reload(loader, ctx));
     }
 
     @Override
@@ -158,49 +164,65 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         if (cachedValues != null) {
             return cachedValues;
         }
+        return Mono.defer(() -> readBatch(keys));
+    }
+
+    private Mono<Values> readBatch(Collection<String> keys) {
+        if (manager != null && manager.isDisposed()) {
+            return Mono.error(new IllegalStateException("Config storage manager closed"));
+        }
         int remaining = keys.size();
-        Map<String, Object> loaded = null;
-        //获取二级缓存中加载的配置
-        Map<String, Cache> cacheLoaded = null;
+        Map<String, Object> loaded = Maps.newHashMapWithExpectedSize(remaining);
+        Map<String, PendingRead> missing = null;
         for (String key : keys) {
             Cache local = getOrCreateCache(key);
+            int version = local.version;
             Value cached = local.getCached();
             if (cached != null) {
                 //命中一级缓存
                 Object value = cached.get();
                 if (value != null) {
-                    if (loaded == null) {
-                        loaded = Maps.newHashMapWithExpectedSize(keys.size());
-                    }
                     loaded.put(key, value);
                 }
             } else {
-                if (cacheLoaded == null) {
-                    cacheLoaded = Maps.newHashMapWithExpectedSize(remaining);
+                if (missing == null) {
+                    missing = Maps.newHashMapWithExpectedSize(remaining);
                 }
-                cacheLoaded.put(key, local);
+                missing.put(key, new PendingRead(local, version));
             }
             remaining--;
         }
-        //全部来自一级缓存则直接返回
-        if (cacheLoaded == null) {
-            return loaded == null
+        if (missing == null) {
+            return loaded.isEmpty()
                 ? EMPTY_VALUES_MONO
                 : Mono.just(Values.of(loaded));
         }
-        if (loaded == null) {
-            loaded = Maps.newHashMapWithExpectedSize(cacheLoaded.size());
+        return loadMissing(missing, loaded);
+    }
+
+    private Mono<Values> loadMissing(Map<String, PendingRead> missing, Map<String, Object> loaded) {
+        // loaded 归本次订阅独占。收齐后再回填，取消或失败不能发布残缺批次。
+        Mono<Map<String, Object>> batch = clusterCache.get(missing.keySet())
+            .collect(() -> loaded, (values, entry) -> {
+                if (missing.containsKey(entry.getKey()) && entry.getValue() != null) {
+                    values.put(entry.getKey(), entry.getValue());
+                }
+            });
+        if (manager != null) {
+            // 关闭以错误终止等待者，同时必须取消仍在读取的批次。
+            batch = Mono.firstWithSignal(Mono.<Map<String, Object>>create(manager::onClose), batch);
         }
+        return batch.map(values -> {
+            for (PendingRead read : missing.values()) {
+                read.complete(values);
+            }
+            return values.isEmpty() ? EMPTY_VALUES : Values.of(values);
+        }).onErrorStop();
+    }
 
-        //需要从二级缓存中加载的配置
-        Set<String> needLoadKeys = cacheLoaded.keySet();
-
-        return new MultiCacheLoaderMono(
-            clusterCache.get(needLoadKeys),
-            cacheLoaded,
-            loaded
-        );
-
+    private Value getCached(String key) {
+        Cache cache = caches.get(key);
+        return cache == null ? null : cache.getCached();
     }
 
     private Mono<Values> getCachedValues(Collection<String> keys) {
@@ -210,12 +232,12 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         }
         Iterator<String> iterator = keys.iterator();
         String firstKey = iterator.next();
-        Value first = getOrCreateCache(firstKey).getCached();
+        Value first = getCached(firstKey);
         if (first == null) {
             return null;
         }
         String secondKey = iterator.next();
-        Value second = getOrCreateCache(secondKey).getCached();
+        Value second = getCached(secondKey);
         if (second == null) {
             return null;
         }
@@ -227,7 +249,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                 : Mono.just(Values.of(firstKey, firstValue, secondKey, secondValue));
         }
         String thirdKey = iterator.next();
-        Value third = getOrCreateCache(thirdKey).getCached();
+        Value third = getCached(thirdKey);
         if (third == null) {
             return null;
         }
@@ -244,21 +266,23 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
     @Override
     public Mono<Boolean> clearExcept(String key, Object expected, Collection<String> retainedKeys) {
-        return clusterCache.clearExcept(key, expected, retainedKeys).flatMap(cleared -> {
-            caches.clear();
-            return cleared ? notify(CacheNotify.expiresAll(id)).thenReturn(true) : Mono.just(false);
-        });
+        return clusterCache.clearExcept(key, expected, retainedKeys)
+            .flatMap(changed -> afterCompare(changed, CacheNotify.expiresAll(id)));
     }
 
     @Override
     public Mono<Boolean> compareAndSet(String key, Object expected, Map<String, Object> updates) {
         return clusterCache.compareAndSet(key, expected, updates)
-            .flatMap(changed -> {
-                updates.keySet().forEach(caches::remove);
-                return changed
-                    ? notify(CacheNotify.expires(id, updates.keySet())).thenReturn(true)
-                    : Mono.just(false);
-            });
+            .flatMap(changed -> afterCompare(changed, CacheNotify.expires(id, updates.keySet())));
+    }
+
+    private Mono<Boolean> afterCompare(boolean changed, CacheNotify event) {
+        if (changed) {
+            return notify(event).thenReturn(true);
+        }
+        // 比较失败说明本地值可能已过期，只清理本节点。
+        clearLocalCache(event);
+        return Reactors.ALWAYS_FALSE;
     }
 
     @Override
@@ -266,12 +290,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         if (CollectionUtils.isEmpty(values)) {
             return Reactors.ALWAYS_TRUE;
         }
-        values.forEach(this::trySetLocalValue);
-
-        return clusterCache
-            .putAll(values)
-            .then(notify(CacheNotify.expires(id, values.keySet())))
-            .then(Reactors.ALWAYS_TRUE);
+        return Mono.defer(() -> write(values, clusterCache.putAll(values)));
     }
 
     @Override
@@ -282,21 +301,35 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         if (value == null) {
             return remove(key);
         }
-        trySetLocalValue(key, value);
-        return clusterCache
-            .put(key, value)
-            .then(notifyRemoveKey(key))
-            .then(Reactors.ALWAYS_TRUE);
+        return Mono.defer(() -> write(Collections.singletonMap(key, value), clusterCache.put(key, value)));
     }
 
-    private void trySetLocalValue(String key, Object value) {
-        if (value == null) {
-            return;
+    private Mono<Boolean> write(Map<String, Object> values, Mono<Boolean> operation) {
+        // 只交接写入前已存在的加载。迟到的确认不能取消失效后新建的任务。
+        Map<String, Cache.Loader> active = null;
+        for (String key : values.keySet()) {
+            Cache cache = caches.get(key);
+            Cache.Loader loader = cache == null ? null : cache.loading;
+            if (loader != null) {
+                if (active == null) {
+                    active = new HashMap<>();
+                }
+                active.put(key, loader);
+            }
         }
-        Cache cache = caches.get(key);
-        if (cache != null) {
-            cache.setValue(cache.version, value);
-        }
+        Map<String, Cache.Loader> pending = active;
+        CacheNotify changed = CacheNotify.expires(id, values.keySet());
+        // Redis HSET 更新已有字段也可能返回 false。沿用成功完成即确认的存储契约。
+        return operation
+            .doOnError(error -> clearLocalCache(changed))
+            .doOnCancel(() -> clearLocalCache(changed))
+            .then(Mono.defer(() -> {
+                if (pending != null) {
+                    pending.forEach((key, loader) -> loader.written(values.get(key)));
+                }
+                return notify(changed);
+            }))
+            .thenReturn(true);
     }
 
     @Override
@@ -311,6 +344,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     public Mono<Value> getAndRemove(String key) {
         return clusterCache
             .getAndRemove(key)
+            // 业务加载器可能只填充了本地缓存，二级没有值时也要失效。
+            .switchIfEmpty(Mono.fromRunnable(() -> caches.remove(key)))
             .flatMap(res -> notify(CacheNotify.expires(id, Collections.singleton(key))).thenReturn(res))
             .map(Value::simple);
     }
@@ -335,16 +370,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         if (CollectionUtils.isEmpty(notify.getKeys())) {
             caches.clear();
         } else {
-            for (String key : notify.getKeys()) {
-                Cache cache = caches.get(key);
-                if (cache == null) {
-                    continue;
-                }
-                // 缓存正在加载中?
-                if (cache.loading == null) {
-                    caches.remove(key, cache);
-                }
-            }
+            // 旧读者由原加载任务完成。通知之后的读者必须使用新条目。
+            notify.getKeys().forEach(caches::remove);
         }
         if (notify.isClear()) {
             if (doOnClear != null) {
@@ -400,100 +427,34 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         sharedKey.addAll(Arrays.asList(key));
     }
 
-    private static Value tryShare(String key, Value val) {
-        if (!sharedKey.contains(key)) {
-            return val;
+    private static Value cacheValue(String key, Object value) {
+        if (value == null) {
+            return NULL;
         }
-        return shared.computeIfAbsent(val, Function.identity());
+        Value result = Value.simple(value);
+        // 共享键可由外部扩展。避免把相等但可变的配置合并到同一个引用。
+        if (sharedKey.contains(key) && (value instanceof String || value instanceof Byte
+            || value instanceof Short || value instanceof Integer || value instanceof Long || value instanceof Boolean)) {
+            return RecyclerUtils.intern(result);
+        }
+        return result;
     }
 
-    @AllArgsConstructor
-    class MultiCacheLoaderMono extends Mono<Values> {
-        private final Flux<? extends Map.Entry<String, Object>> source;
-        private final Map<String, Cache> keys;
-        private final Map<String, Object> container;
+    @RequiredArgsConstructor
+    private static final class PendingRead {
+        private final Cache cache;
+        private final int version;
 
-        @Override
-        public void subscribe(@Nonnull CoreSubscriber<? super Values> actual) {
-            source.subscribe(
-                new MultiCacheLoader(keys, container, actual)
-            );
-        }
-
-    }
-
-    @AllArgsConstructor
-    class MultiCacheLoader extends BaseSubscriber<Map.Entry<String, Object>> implements Scannable {
-        private final Map<String, Cache> keys;
-        private final Map<String, Object> container;
-        private final CoreSubscriber<? super Values> actual;
-
-        @Override
-        protected void hookOnSubscribe(@Nonnull Subscription subscription) {
-            actual.onSubscribe(this);
-        }
-
-        @Override
-        @Nonnull
-        public Context currentContext() {
-            return actual.currentContext();
-        }
-
-        @Override
-        protected void hookOnNext(Map.Entry<String, Object> entry) {
-            String key = entry.getKey();
-            Object value = entry.getValue();
-            //加载到一级缓存中
-            Cache cache = keys.remove(key);
-            if (cache == null) {
-                cache = getOrCreateCache(key);
-            }
-            cache.setValue(cache.version, value);
-            Object val = cache.getCachedValue();
-            //最新值为null?可能是并发读写.版本不一致,还未成功加载值,直接使用获取到的值.
-            if (val == null) {
-                val = value;
-            }
-            //设置最新的值,防止并发更新导致不一致
-            if (val != null) {
-                container.put(key, val);
-            }
-            request(1);
-        }
-
-        @Override
-        protected void hookOnError(@Nonnull Throwable throwable) {
-            actual.onError(throwable);
-        }
-
-        @Override
-        protected void hookOnComplete() {
-            //还有配置没加载出来,说明这些配置不存在，则全部设置为null
-            if (!keys.isEmpty()) {
-                for (Map.Entry<String, Cache> entry : keys.entrySet()) {
-                    String needLoadKey = entry.getKey();
-                    Cache cache = entry.getValue();
-                    cache.setValue(cache.version, null);
-                    //设置最新的值,防止并发更新导致不一致
-                    Object val = cache.getCachedValue();
-                    if (val != null) {
-                        container.put(needLoadKey, val);
-                    }
+        void complete(Map<String, Object> values) {
+            // 缺失结果也要校验请求发出时的版本，不能覆盖后到的新值或复活已删除的数据。
+            if (!cache.setValue(null, version, values.get(cache.key), false) && cache.ref != null) {
+                Value current = cache.cached;
+                if (current == NULL) {
+                    values.remove(cache.key);
+                } else if (current != null) {
+                    values.put(cache.key, current.get());
                 }
             }
-            actual.onNext(container.isEmpty() ? EMPTY_VALUES : Values.of(container));
-            actual.onComplete();
-        }
-
-        @Override
-        public Object scanUnsafe(@Nonnull Attr key) {
-            if (key == Attr.RUN_STYLE) {
-                return Attr.RunStyle.SYNC;
-            }
-            if (key == Attr.ACTUAL) {
-                return actual;
-            }
-            return null;
         }
     }
 
@@ -520,10 +481,10 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
             return expires > 0 && System.currentTimeMillis() - t > expires;
         }
 
-        Mono<Value> getRef(Mono<Object> loader) {
+        Mono<Value> getRef() {
             Mono<Value> current = ref;
             if (current == null || isExpired()) {
-                return reload(loader);
+                return null;
             }
             updateTime();
             return current;
@@ -550,23 +511,29 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         }
 
         boolean setValue(int expectedVersion, Object value) {
-            return setValue(null, expectedVersion, value);
+            return setValue(null, expectedVersion, value, true);
         }
 
         // 只在单个条目内交接加载任务。读者等待的结果归属于该任务，不能分两次读取、取消。
-        private boolean setValue(Loader source, int expectedVersion, Object value) {
-            Value next = value == null ? NULL : tryShare(key, Value.simple(value));
+        private boolean setValue(Loader source, int expectedVersion, Object value, boolean replace) {
+            if (version != expectedVersion) {
+                return false;
+            }
+            Value next = cacheValue(key, value);
             Loader previous;
             synchronized (this) {
-                if (version != expectedVersion || (source != null && loading != source)) {
+                if (version != expectedVersion || (!replace && loading != source)) {
                     return false;
                 }
                 previous = loading;
                 updateTime();
                 cached = next;
-                ref = next == NULL ? Mono.empty() : Mono.just(next);
+                ref = next != NULL ? Mono.just(next)
+                    : source != null && source.hasLoader ? Mono.empty() : STORAGE_MISS;
                 version++;
-                loading = null;
+                if (previous != null) {
+                    loading = null;
+                }
             }
             // 取消和通知都可能同步重入 getConfig，必须先发布新值并退出临界区。
             if (source != null) {
@@ -577,46 +544,102 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
             return true;
         }
 
-        Mono<Value> reload(Mono<Object> fallback) {
+        Mono<Value> reload(Mono<Object> fallback, ContextView context) {
             Loader next;
+            boolean loadOnly;
             synchronized (this) {
                 if (loading != null) {
-                    return loading.result.asMono();
+                    loading.readers++;
+                    // 已在普通读上等待的业务读，只有确实未命中才重新竞争一次加载。
+                    return fallback != null && !loading.hasLoader
+                        ? loading.waiting.switchIfEmpty(Mono.defer(() -> getConfig(key, fallback)))
+                        : loading.waiting;
                 }
-                // 等待进入临界区时，写入或另一轮回源可能已经完成。
-                if (ref != null && !isExpired()) {
-                    updateTime();
-                    return ref;
+                Mono<Value> hit = getRef();
+                loadOnly = hit == STORAGE_MISS && fallback != null;
+                if (hit != null && !loadOnly) {
+                    return hit;
                 }
-                next = new Loader(version);
+                next = new Loader(version, Context.of(context), fallback != null);
                 loading = next;
-                ref = next.result.asMono();
-            }
-            Mono.defer(() -> clusterCache.get(key))
-                .switchIfEmpty(fallback)
-                .subscribe(next);
-            return next.result.asMono();
-        }
-
-        void clear(Value fallback) {
-            Loader previous;
-            Value value;
-            synchronized (this) {
-                previous = loading;
-                value = cached == null ? fallback : cached;
                 ref = null;
-                version++;
-                loading = null;
             }
-            if (previous != null) {
-                previous.cancelWith(value);
+            // 一次回源由条目持有，不能把首个调用方的取消直接传给其他读者。
+            if (manager != null) {
+                manager.track(next);
             }
+            if (!next.isDisposed()) {
+                Mono<Object> source = loadOnly ? fallback : Mono.defer(() -> clusterCache.get(key));
+                if (!loadOnly && fallback != null) {
+                    source = source.switchIfEmpty(fallback);
+                }
+                // 传递路由等请求上下文，禁止单个读者的 onErrorContinue 把共享异常转成负缓存。
+                source.onErrorStop().subscribe(next);
+            }
+            return next.waiting;
         }
 
         @RequiredArgsConstructor
         private class Loader extends BaseSubscriber<Object> {
             private final int loadingVersion;
-            private final Sinks.One<Value> result = Sinks.one();
+            private final Context context;
+            private final boolean hasLoader;
+            // 只有在 Cache 锁内摘下当前 Loader 的一方能在锁外发射，多个读者共享这一次终止。
+            private final Sinks.One<Value> result = Sinks.unsafe().one();
+            private final Mono<Value> waiting = result.asMono().doOnCancel(this::leave);
+            private int readers = 1;
+
+            @Override
+            public Context currentContext() {
+                return context;
+            }
+
+            private void leave() {
+                synchronized (Cache.this) {
+                    if (loading != this || --readers != 0) {
+                        return;
+                    }
+                    loading = null;
+                    version++;
+                }
+                dispose();
+            }
+
+            @Override
+            public void dispose() {
+                // 关闭可早于 onSubscribe，此时 BaseSubscriber 不会调用 hookOnCancel 或 hookFinally。
+                boolean closed;
+                synchronized (Cache.this) {
+                    closed = loading == this;
+                    if (closed) {
+                        loading = null;
+                        version++;
+                    }
+                }
+                try {
+                    cancel();
+                } finally {
+                    if (manager != null) {
+                        manager.untrack(this);
+                    }
+                    if (closed) {
+                        result.tryEmitError(new IllegalStateException("Config storage manager closed"));
+                    }
+                }
+            }
+
+            @Override
+            protected void hookFinally(@Nonnull SignalType type) {
+                if (manager != null && type != SignalType.CANCEL) {
+                    manager.untrack(this);
+                }
+            }
+
+            void written(Object value) {
+                if (caches.get(key) == Cache.this && loading == this) {
+                    setValue(loadingVersion, value);
+                }
+            }
 
             void cancelWith(Value value) {
                 try {
@@ -636,13 +659,13 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
             @Override
             protected void hookOnNext(@Nonnull Object value) {
-                setValue(this, loadingVersion, value);
+                setValue(this, loadingVersion, value, false);
             }
 
             @Override
             protected void hookOnComplete() {
                 if (loading == this) {
-                    setValue(this, loadingVersion, null);
+                    setValue(this, loadingVersion, null, false);
                 }
             }
 
@@ -659,7 +682,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                     version++;
                     loading = null;
                 }
-                if (fallback == null) {
+                if (fallback == null || fallback == NULL) {
                     result.tryEmitError(error);
                 } else {
                     log.warn("load cache [{} {}] failed, use cached value, ver:{}", id, key, loadingVersion, error);
