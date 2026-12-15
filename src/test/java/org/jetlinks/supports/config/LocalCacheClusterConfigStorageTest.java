@@ -4,6 +4,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.jetlinks.core.Value;
 import org.jetlinks.core.Values;
 import org.jetlinks.core.cluster.ClusterCache;
+import org.jetlinks.core.utils.RecyclerUtils;
 import org.jetlinks.supports.event.InternalEventBus;
 import org.junit.Test;
 import reactor.core.Disposable;
@@ -12,6 +13,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
+import reactor.test.util.RaceTestUtils;
 
 import java.time.Duration;
 import java.util.AbstractMap;
@@ -22,6 +24,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -162,6 +165,299 @@ public class LocalCacheClusterConfigStorageTest {
         assertEquals(Collections.singletonList("name"), requests.get(1));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    public void invalidationDetachesAnInFlightReadWithoutStrandingItsReaders() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        Sinks.One<Object> first = Sinks.one();
+        when(remote.get("key")).thenReturn(first.asMono(), Mono.just("new"));
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+
+        CompletableFuture<Value> before = storage.getConfig("key").toFuture();
+        storage.clearLocalCache(CacheNotify.expires("test", Collections.singleton("key")));
+        CompletableFuture<Value> after = storage.getConfig("key").toFuture();
+        first.tryEmitValue("old");
+
+        assertEquals("old", before.getNow(null).get());
+        assertEquals("new", after.getNow(null).get());
+        assertEquals("new", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+        verify(remote, times(2)).get("key");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void lateBatchCannotOverwriteNewerPositiveOrNegativeResults() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Sinks.One<Void> response = Sinks.one();
+        List<String> keys = Arrays.asList("changed", "removed", "added", "same");
+        when(remote.get(anyCollection())).thenReturn(response.asMono().thenMany(Flux.just(
+            new AbstractMap.SimpleImmutableEntry<String, Object>("changed", "old"),
+            new AbstractMap.SimpleImmutableEntry<String, Object>("removed", "deleted"),
+            new AbstractMap.SimpleImmutableEntry<String, Object>("same", "unchanged"))));
+        when(remote.get("changed")).thenReturn(Mono.just("new"));
+        when(remote.get("removed")).thenReturn(Mono.empty());
+        when(remote.get("added")).thenReturn(Mono.just("added"));
+
+        CompletableFuture<Values> batch = storage.getConfigs(keys).toFuture();
+        assertEquals("new", storage.getConfig("changed").block(Duration.ofSeconds(2)).get());
+        assertNull(storage.getConfig("removed").block(Duration.ofSeconds(2)));
+        assertEquals("added", storage.getConfig("added").block(Duration.ofSeconds(2)).get());
+        response.tryEmitEmpty();
+
+        Map<String, Object> expected = new HashMap<>();
+        expected.put("changed", "new");
+        expected.put("added", "added");
+        expected.put("same", "unchanged");
+        assertEquals(expected, batch.getNow(null).getAllValues());
+        assertEquals(expected, storage.getConfigs(keys).block(Duration.ofSeconds(2)).getAllValues());
+        verify(remote).get(anyCollection());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void batchCreatesMissingEntriesOnlyOnSubscription() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        var storage = createStorage(remote);
+        storage.getConfigs(List.of("a", "b"));
+        storage.getConfigs(List.of("a", "b", "c"));
+        storage.getConfigs(IntStream.range(0, 1000).mapToObj(Integer::toString).toList());
+        assertEquals(0, storage.localEntryCount());
+        verifyNoInteractions(remote);
+
+        when(remote.get("a")).thenReturn(Mono.just("old"), Mono.just("new"));
+        when(remote.get(anyCollection())).thenReturn(Flux.just(Map.entry("b", (Object) "B")));
+        storage.getConfig("a").block(Duration.ofSeconds(2));
+        var read = storage.getConfigs(List.of("a", "b"));
+        assertEquals(1, storage.localEntryCount());
+        var first = read.block(Duration.ofSeconds(2));
+        storage.clearLocalCache(CacheNotify.expires("test", List.of("a")));
+        storage.getConfig("a").block(Duration.ofSeconds(2));
+        assertEquals(Map.of("a", "new", "b", "B"), read.block(Duration.ofSeconds(2)).getAllValues());
+        assertEquals(Map.of("a", "old", "b", "B"), first.getAllValues());
+        verify(remote).get(anyCollection());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void emptyRemovalInvalidatesOnlyTheLocalKeyOnCompletion() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        var storage = createStorage(remote);
+        when(remote.get(anyString())).thenReturn(Mono.empty());
+        when(remote.getAndRemove("a")).thenReturn(Mono.never(), Mono.error(new IllegalStateException("failed")),
+                                                  Mono.empty(), Mono.just("stored"));
+        storage.getConfig("a", Mono.just("old")).block(Duration.ofSeconds(2));
+        storage.getConfig("b", Mono.just("keep")).block(Duration.ofSeconds(2));
+        storage.getAndRemove("a").toFuture().cancel(false);
+        assertTrue(storage.getAndRemove("a").toFuture().isCompletedExceptionally());
+        assertEquals("old", storage.getConfig("a").block(Duration.ofSeconds(2)).get());
+        assertNull(storage.getAndRemove("a").block(Duration.ofSeconds(2)));
+        assertEquals("fresh", storage.getConfig("a", Mono.just("fresh")).block(Duration.ofSeconds(2)).get());
+        assertEquals("keep", storage.getConfig("b").block(Duration.ofSeconds(2)).get());
+        assertEquals("stored", storage.getAndRemove("a").block(Duration.ofSeconds(2)).get());
+        assertNull(storage.getConfig("a").block(Duration.ofSeconds(2)));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void resubscribedBatchNeverReattachesInvalidatedEntries() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        when(remote.get(anyCollection())).thenReturn(Flux.just(
+            new AbstractMap.SimpleImmutableEntry<>("key", (Object) "old")));
+        when(remote.get("key")).thenReturn(Mono.just("new"));
+        Mono<Values> batch = storage.getConfigs(Collections.singleton("key"));
+        Values first = batch.block(Duration.ofSeconds(2));
+        storage.clearLocalCache(CacheNotify.expires("test", Collections.singleton("key")));
+        assertEquals("new", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+        batch.block(Duration.ofSeconds(2));
+        assertEquals("new", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+        assertEquals("old", first.getAllValues().get("key"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void mutableValuesAreNeverInternedEvenForSharedKeys() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Map<String, String> a = new HashMap<>();
+        Map<String, String> b = new HashMap<>();
+        when(remote.get("state")).thenReturn(Mono.just(a));
+        when(remote.get("protocol")).thenReturn(Mono.just(b));
+
+        assertSame(a, storage.getConfig("state").block(Duration.ofSeconds(2)).get());
+        assertSame(b, storage.getConfig("protocol").block(Duration.ofSeconds(2)).get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void cancelledOrFailedBatchDoesNotPublishPartialResults() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        List<String> keys = Arrays.asList("a", "b");
+        Flux<Map.Entry<String, Object>> partial = Flux.just(new AbstractMap.SimpleImmutableEntry<>("a", "old"));
+        IllegalStateException failure = new IllegalStateException("interrupted");
+        when(remote.get(anyCollection())).thenReturn(
+            partial.concatWith(Flux.never()), partial.concatWith(Flux.error(failure)));
+        when(remote.get("a")).thenReturn(Mono.just("new"));
+
+        Disposable pending = storage.getConfigs(keys).subscribe();
+        pending.dispose();
+        StepVerifier.create(storage.getConfigs(keys))
+                    .expectErrorMatches(error -> error == failure)
+                    .verify(Duration.ofSeconds(2));
+        assertEquals("new", storage.getConfig("a").block(Duration.ofSeconds(2)).get());
+        verify(remote).get("a");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void plainMissStillAllowsOneSharedBusinessLoad() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Sinks.One<Object> plain = Sinks.one();
+        Sinks.One<Object> business = Sinks.one();
+        when(remote.get("key")).thenReturn(plain.asMono());
+        when(remote.get(anyCollection())).thenReturn(Flux.empty());
+        var first = storage.getConfig("key").toFuture();
+        var joined = storage.getConfig("key", business.asMono()).toFuture();
+        plain.tryEmitEmpty();
+        assertTrue(first.isDone());
+        assertNull(first.getNow(null));
+        assertEquals(1, business.currentSubscriberCount());
+        var second = storage.getConfig("key", business.asMono()).toFuture();
+        assertEquals(1, business.currentSubscriberCount());
+        business.tryEmitValue("found");
+        assertEquals("found", joined.getNow(null).get());
+        assertEquals("found", second.getNow(null).get());
+        verify(remote, times(1)).get("key");
+
+        storage.getConfigs(Arrays.asList("missing", "other")).block(Duration.ofSeconds(2));
+        AtomicInteger loads = new AtomicInteger();
+        Mono<Object> empty = Mono.defer(() -> {
+            loads.incrementAndGet();
+            return Mono.empty();
+        });
+        assertNull(storage.getConfig("missing", empty).block(Duration.ofSeconds(2)));
+        assertNull(storage.getConfig("missing", empty).block(Duration.ofSeconds(2)));
+        assertEquals(1, loads.get());
+        verify(remote, never()).get("missing");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void callerCannotSkipLoaderErrorsAndCacheAnEmptyResult() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        when(remote.get("key")).thenReturn(Mono.empty());
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Mono<Object> broken = Mono.just("value").map(value -> { throw new IllegalArgumentException("broken"); });
+        StepVerifier.create(storage.getConfig("key", broken).onErrorContinue((error, value) -> fail()))
+            .expectErrorMessage("broken").verify(Duration.ofSeconds(2));
+        assertEquals("retry", storage.getConfig("key", Mono.just("retry")).block(Duration.ofSeconds(2)).get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void lastCancelledReaderReleasesSourceAndAReusedMonoCanReload() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Sinks.One<Object> response = Sinks.one();
+        AtomicInteger attempts = new AtomicInteger();
+        when(remote.get("key")).thenReturn(Mono.empty());
+        Mono<Value> read = storage.getConfig("key", Mono.deferContextual(ctx -> {
+            assertEquals("A", ctx.get("route"));
+            return attempts.incrementAndGet() == 1 ? response.asMono() : Mono.just("retry");
+        })).contextWrite(ctx -> ctx.put("route", "A"));
+        assertEquals(0, attempts.get());
+        assertEquals(0, storage.localEntryCount());
+        CompletableFuture<Value> first = read.toFuture();
+        CompletableFuture<Value> second = read.toFuture();
+        assertEquals(1, attempts.get());
+        first.cancel(false);
+        assertEquals(1, response.currentSubscriberCount());
+        second.cancel(false);
+        assertEquals(0, response.currentSubscriberCount());
+        assertEquals("retry", read.block(Duration.ofSeconds(2)).get());
+        response.tryEmitValue("late");
+        assertEquals("retry", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+        assertEquals(2, attempts.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void failedOrCancelledWriteCannotPublishUnconfirmedValues() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        when(remote.get("key")).thenReturn(Mono.just("old"));
+        when(remote.put("key", "new")).thenReturn(Mono.error(new IllegalStateException("failed")));
+        when(remote.putAll(anyMap())).thenReturn(Mono.never());
+        assertEquals("old", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+
+        Mono<Boolean> single = storage.setConfig("key", "new");
+        Mono<Boolean> batch = storage.setConfigs(Collections.singletonMap("key", "new"));
+        verify(remote, never()).put(anyString(), any());
+        verify(remote, never()).putAll(anyMap());
+        assertEquals("old", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+        StepVerifier.create(single).expectErrorMessage("failed").verify(Duration.ofSeconds(2));
+        assertEquals("old", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+        StepVerifier.create(batch).thenCancel().verify(Duration.ofSeconds(2));
+        assertEquals("old", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void onlyTheConfirmedWriteCanReleaseWaitingReaders() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Sinks.One<Object> response = Sinks.one();
+        Sinks.One<Boolean> ack = Sinks.one();
+        when(remote.get("key")).thenReturn(response.asMono());
+        when(remote.putAll(anyMap())).thenReturn(ack.asMono());
+        CompletableFuture<Value> reader = storage.getConfig("key").toFuture();
+        Mono<Boolean> write = storage.setConfigs(Collections.singletonMap("key", "saved"));
+        assertFalse(reader.isDone());
+        CompletableFuture<Boolean> completion = write.toFuture();
+        assertFalse(reader.isDone());
+        assertEquals(1, response.currentSubscriberCount());
+        ack.tryEmitValue(true);
+        assertEquals("saved", reader.getNow(null).get());
+        assertTrue(completion.getNow(false));
+        assertEquals(0, response.currentSubscriberCount());
+    }
+
+    @Test
+    public void batchReadDoesNotCancelPendingBusinessFallback() {
+        for (boolean batchFirst : new boolean[] {false, true}) {
+            for (boolean missing : new boolean[] {false, true}) {
+                checkBatchFallback(batchFirst, missing);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkBatchFallback(boolean batchFirst, boolean missing) {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Sinks.Empty<Void> batch = Sinks.empty();
+        Sinks.One<Object> single = Sinks.one();
+        Flux<Map.Entry<String, Object>> rows = missing
+            ? Flux.empty() : Flux.just(new AbstractMap.SimpleImmutableEntry<>("key", "old"));
+        when(remote.get(anyCollection())).thenReturn(batch.asMono().thenMany(rows));
+        when(remote.get("key")).thenReturn(Mono.empty());
+        CompletableFuture<Value> reader = batchFirst ? null : storage.getConfig("key", single.asMono()).toFuture();
+        CompletableFuture<Values> group = storage.getConfigs(Collections.singleton("key")).toFuture();
+        if (batchFirst) {
+            reader = storage.getConfig("key", single.asMono()).toFuture();
+        }
+        batch.tryEmitEmpty();
+        assertTrue(group.isDone());
+        assertFalse(reader.isDone());
+        assertEquals(1, single.currentSubscriberCount());
+        single.tryEmitValue("fresh");
+        assertEquals("fresh", reader.getNow(null).get());
+        assertEquals("fresh", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+    }
+
     private static LocalCacheClusterConfigStorage createStorage(ClusterCache<String, Object> clusterCache) {
         EventBusStorageManager manager = mock(EventBusStorageManager.class);
         when(manager.doNotify(any())).thenReturn(Mono.empty());
@@ -292,7 +588,11 @@ public class LocalCacheClusterConfigStorageTest {
 
         assertNotNull(v1);
         assertNotNull(v2);
-        assertSame(v1, v2); // They should be same instance due to tryShare
+        if (RecyclerUtils.INTERN_ENABLED) {
+            assertSame(v1, v2);
+        } else {
+            assertNotSame(v1, v2);
+        }
         assertEquals("same-value", v1.asString());
         assertEquals("same-value", v2.asString());
 
@@ -310,49 +610,72 @@ public class LocalCacheClusterConfigStorageTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void testAwaitLeakOnCompleteMismatch() {
-        ClusterCache<String, Object> clusterCache = mock(ClusterCache.class);
-        EventBusStorageManager manager = mock(EventBusStorageManager.class);
-        when(manager.doNotify(any())).thenReturn(Mono.empty());
+    public void writeCompletesSharedReadersAndPublishesBeforeCancellation() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Sinks.One<Object> response = Sinks.one();
+        AtomicReference<Value> duringCancel = new AtomicReference<>();
+        when(remote.get("key")).thenReturn(response.asMono().doOnCancel(() ->
+            duringCancel.set(storage.getConfig("key").toFuture().getNow(null))));
+        when(remote.put("key", "updated")).thenReturn(Mono.just(true));
 
+        CompletableFuture<Value> first = storage.getConfig("key").toFuture();
+        CompletableFuture<Value> second = storage.getConfig("key").toFuture();
+        CompletableFuture<Value> cancelled = storage.getConfig("key").toFuture();
+        cancelled.cancel(false);
+        assertFalse(first.isDone());
+        assertFalse(second.isDone());
+
+        storage.setConfig("key", "updated").block(Duration.ofSeconds(2));
+        response.tryEmitValue("stale");
+
+        assertNotNull(duringCancel.get());
+        assertEquals("updated", duringCancel.get().get());
+        assertSame(duringCancel.get(), first.getNow(null));
+        assertSame(duringCancel.get(), second.getNow(null));
+        assertTrue(cancelled.isCancelled());
+        verify(remote, times(1)).get("key");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void racingReadAndCacheFillAlwaysTerminate() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        Map<String, LocalCacheClusterConfigStorage.Cache> entries = new ConcurrentHashMap<>();
         LocalCacheClusterConfigStorage storage = new LocalCacheClusterConfigStorage(
-            "test",
-            manager,
-            clusterCache,
-            -1,
-            null,
-            new ConcurrentHashMap<>()
-        );
-
-        // 模拟一个加载缓慢的空配置
-        when(clusterCache.get(anyString())).thenReturn(Mono.empty().delaySubscription(Duration.ofMillis(100)));
-
-        Mono<Value> result = storage.getConfig("test_key");
-
-        // 1. 触发第一次获取，进入 reload 流程
-        result.subscribe();
-
-        when(clusterCache.put(anyString(), any())).thenReturn(Mono.just(true));
-
-        // 等待 Loader(0) 启动
-        try {
-            Thread.sleep(50);
-        } catch (InterruptedException ignore) {
+            "test", mock(EventBusStorageManager.class), remote, -1, null, entries);
+        AtomicReference<Sinks.One<Object>> response = new AtomicReference<>();
+        when(remote.get("key")).thenAnswer(ignore -> response.get().asMono());
+        for (int i = 0; i < 1000; i++) {
+            LocalCacheClusterConfigStorage.Cache entry = storage.new Cache("key");
+            entries.put("key", entry);
+            response.set(Sinks.one());
+            AtomicReference<CompletableFuture<Value>> read = new AtomicReference<>();
+            RaceTestUtils.race(() -> read.set(storage.getConfig("key").toFuture()),
+                               () -> entry.setValue(0, "updated"));
+            // 写入和回源均已结束。被替换的加载即使收不到回源响应，也必须通知所有读者。
+            response.get().tryEmitValue("updated");
+            assertTrue("reader stranded in round " + i, read.get().isDone());
+            assertEquals("updated", read.get().join().get());
+            assertNull(entry.loading);
         }
+    }
 
-        // 2. 触发 version 变更。这会增加版本号并清空 version=0 对应的 await。
-        // 但 Loader(0) 内部仍然持有 version=0，并在 100ms 后完成。
-        storage.setConfig("test_key", "value").block();
+    @Test
+    @SuppressWarnings("unchecked")
+    public void synchronousLoadFailureDoesNotStrandTheNextRead() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        IllegalStateException failure = new IllegalStateException("load failed");
+        when(remote.get("key")).thenThrow(failure).thenReturn(Mono.just("retry"));
 
-        // 3. 验证之前的 result (Loader(0)) 是否能正确完成。
-        // 在修复前，它会因为 version mismatch 而既不完成也不报错，导致 StepVerifier 超时。
-        // 现在修复后，因为 setConfig 触发了 setValue(version, value)，这会 emitValue("value") 到 await。
-        // 所以这里应该收到 "value" 而不是直接 Complete。
-        StepVerifier.create(result)
-                    .expectSubscription()
-                    .expectNextMatches(v -> "value".equals(v.asString()))
+        StepVerifier.create(storage.getConfig("key"))
+                    .expectErrorMatches(error -> error == failure)
+                    .verify(Duration.ofSeconds(2));
+        StepVerifier.create(storage.getConfig("key"))
+                    .expectNextMatches(value -> "retry".equals(value.get()))
                     .expectComplete()
-                    .verify(Duration.ofMillis(500));
+                    .verify(Duration.ofSeconds(2));
     }
 
     @Test
