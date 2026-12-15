@@ -1,5 +1,18 @@
 # LocalCacheClusterConfigStorage 稳态读取优化
 
+## 单键加载与并发写入
+
+`jetlinks-supports/src/main/java/org/jetlinks/supports/config/LocalCacheClusterConfigStorage.java` 的单键读取会共享一次回源。旧实现分开读取等待结果与回源任务。写线程先读到空的等待结果，读线程随后创建任务并开始等待，写线程再取消新任务时就遗漏了读者。即便 Redis 已返回、缓存已有值，先前订阅的 `Mono` 也可能一直没有终止信号。
+
+`Cache.Loader` 持有本次加载的 `Sinks.One`。创建任务、确认版本和交接结果仅在单个缓存条目内同步。写入先发布新值，再到锁外取消被替换的任务并完成其读者。迟到响应不能接管下一轮加载。失败时沿用旧值回退或传递错误，下一次读取可以重新加载。命中已有值不加锁。配置接口、Redis 协议、集群失效通知及 TTL 规则保持不变。
+
+2026-12-15 验证结果如下。
+
+- `LocalCacheClusterConfigStorageTest` 覆盖并发回填、共享读者、取消回调重入与同步失败恢复。原实现运行这组测试出现 3 项失败，修复后存储相关的 28 项全部通过。
+- 同一双线程驱动在原版 20 万轮中发现 46 个未完成的读者。修复后 5 组各 20 万轮均为 0，其中一组显式从本地 Maven 快照加载。该数据用于验证竞态，不代表生产发生率。
+- 统一 Testcontainers Redis 与两节点 RPC 探针每轮执行 1 万组并发读写。原版第 5 轮超过 30 秒，修复版连续 12 轮完成。两端均与 Redis 的实际落库值一致，随后有序写入也在两端可见。并发写入的最大编号不代表最后一次落库。
+- 在 1.3 分支的隔离工作树直接运行 `mvn -o -Dtest=LocalCacheClusterConfigStorageTest,ConfigStorageMonitorTest,EventBusStorageManagerTest test`，28 项全部通过。与 EventBus 的联合回归 61 项通过。
+
 ## 配置存储被动观测
 
 本次仅扩展 `EventBusStorageManager.ConfigStorageManagerMbean` 的数量统计与本地条目查看。

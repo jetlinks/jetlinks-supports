@@ -5,20 +5,17 @@ import lombok.AllArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
-import org.hswebframework.web.exception.BusinessException;
 import org.jetlinks.core.Value;
 import org.jetlinks.core.Values;
 import org.jetlinks.core.cluster.ClusterCache;
 import org.jetlinks.core.config.ConfigKey;
 import org.jetlinks.core.config.ConfigStorage;
 import org.jetlinks.core.device.DeviceConfigKey;
-import org.jetlinks.core.event.EventBus;
 import org.jetlinks.core.utils.Reactors;
 import org.reactivestreams.Subscription;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.ConcurrentReferenceHashMap;
 import reactor.core.CoreSubscriber;
-import reactor.core.Disposable;
 import reactor.core.Scannable;
 import reactor.core.publisher.*;
 import reactor.util.context.Context;
@@ -31,32 +28,12 @@ import javax.management.openmbean.OpenDataException;
 import javax.management.openmbean.OpenType;
 import javax.management.openmbean.SimpleType;
 import java.util.*;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
-import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 @Slf4j
 public class LocalCacheClusterConfigStorage implements ConfigStorage {
-    @SuppressWarnings("all")
-    private static final AtomicReferenceFieldUpdater<Cache, Mono> CACHE_REF = AtomicReferenceFieldUpdater
-        .newUpdater(Cache.class, Mono.class, "ref");
-    @SuppressWarnings("all")
-    private static final AtomicReferenceFieldUpdater<Cache, Value> CACHED = AtomicReferenceFieldUpdater
-        .newUpdater(Cache.class, Value.class, "cached");
-
-    @SuppressWarnings("all")
-    private static final AtomicReferenceFieldUpdater<Cache, Sinks.One> AWAIT = AtomicReferenceFieldUpdater
-        .newUpdater(Cache.class, Sinks.One.class, "await");
-
-    private static final AtomicIntegerFieldUpdater<Cache> CACHE_VERSION = AtomicIntegerFieldUpdater
-        .newUpdater(Cache.class, "version");
-
-    private static final AtomicReferenceFieldUpdater<Cache, Disposable> CACHE_LOADING = AtomicReferenceFieldUpdater
-        .newUpdater(Cache.class, Disposable.class, "loading");
-
     private static final Map<Value, Value> shared = new ConcurrentReferenceHashMap<>(1024);
 
     private static final Set<String> sharedKey = ConcurrentHashMap.newKeySet();
@@ -260,12 +237,6 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
             : Mono.just(Values.of(firstKey, firstValue, secondKey, secondValue, thirdKey, thirdValue));
     }
 
-    private void updateValue(Cache cache, int version, Object value) {
-        if (cache != null) {
-            cache.updateValue(version, value == null ? null : Value.simple(value));
-        }
-    }
-
     @Override
     public boolean supportsAtomicUpdates() {
         return clusterCache.supportsAtomicUpdates();
@@ -370,7 +341,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                     continue;
                 }
                 // 缓存正在加载中?
-                if (CACHE_LOADING.get(cache) == null) {
+                if (cache.loading == null) {
                     caches.remove(key, cache);
                 }
             }
@@ -533,8 +504,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         volatile Value cached;
 
         volatile Mono<Value> ref;
-        volatile Sinks.One<Value> await;
-        volatile Disposable loading;
+        volatile Loader loading;
 
         @Override
         public String toString() {
@@ -550,22 +520,13 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
             return expires > 0 && System.currentTimeMillis() - t > expires;
         }
 
-        @SuppressWarnings("unchecked")
         Mono<Value> getRef(Mono<Object> loader) {
-            Mono<Value> ref = CACHE_REF.get(this);
-            if (isExpired() || ref == null) {
+            Mono<Value> current = ref;
+            if (current == null || isExpired()) {
                 return reload(loader);
             }
             updateTime();
-            Value cached = CACHED.get(this);
-            if (cached != null && !(ref instanceof Callable)) {
-                // 补偿，在某些极端情况下，await没有正确清理？
-                if (CACHE_LOADING.get(this) == null && AWAIT.get(this) != null) {
-                    error(new BusinessException.NoStackTrace("conflict cache load"));
-                }
-                return cached.get() == null ? Mono.empty() : Mono.just(cached);
-            }
-            return ref;
+            return current;
         }
 
         public Value getCached() {
@@ -588,191 +549,122 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
             }
         }
 
-        boolean setValue(int version, Object value) {
-            Sinks.One<Value> await = await();
-            Disposable loading = CACHE_LOADING.get(this);
-            // 外部更新，如果当前正在加载，则尝试取消加载。
-            if (loading != null) {
-                if (CACHE_LOADING.compareAndSet(this, loading, null)) {
-                    loading.dispose();
+        boolean setValue(int expectedVersion, Object value) {
+            return setValue(null, expectedVersion, value);
+        }
+
+        // 只在单个条目内交接加载任务。读者等待的结果归属于该任务，不能分两次读取、取消。
+        private boolean setValue(Loader source, int expectedVersion, Object value) {
+            Value next = value == null ? NULL : tryShare(key, Value.simple(value));
+            Loader previous;
+            synchronized (this) {
+                if (version != expectedVersion || (source != null && loading != source)) {
+                    return false;
                 }
+                previous = loading;
+                updateTime();
+                cached = next;
+                ref = next == NULL ? Mono.empty() : Mono.just(next);
+                version++;
+                loading = null;
             }
-            return setValue(await, null, version, value);
-        }
-
-        boolean setValue(Sinks.One<Value> await, Disposable loading, int version, Object value) {
-            return setValue(await, loading, version, value == null ? null : Value.simple(value));
-        }
-
-        boolean updateValue(int version, Value value) {
-            Value cached = CACHED.get(this);
-            int currentVersion = this.version;
-            if (currentVersion > version) {
-                if (log.isDebugEnabled()) {
-                    log.debug(
-                        "local cache [id=`{},`key=`{}` value={}] version not match, expect:<= {},actual:{}",
-                        id, key, value == null ? null : value.get(), version, currentVersion
-                    );
-                }
-                CACHE_REF.compareAndSet(this, Mono.justOrEmpty(cached), null);
-                return false;
+            // 取消和通知都可能同步重入 getConfig，必须先发布新值并退出临界区。
+            if (source != null) {
+                source.complete(next);
+            } else if (previous != null) {
+                previous.cancelWith(next);
             }
-
-            if (CACHE_VERSION.compareAndSet(this, currentVersion, version + 1)) {
-                if (value != null) {
-                    value = tryShare(key, value);
-                    CACHED.set(this, value);
-                    CACHE_REF.set(this, Mono.just(value));
-                } else {
-                    CACHED.set(this, NULL);
-                    CACHE_REF.set(this, Mono.empty());
-                }
-                return true;
-            } else {
-                if (log.isDebugEnabled()) {
-                    log.debug(
-                        "local cache [id=`{},`key=`{}` value={}] version not match, expect:{},actual:{}",
-                        id, key, value == null ? null : value.get(), version, this.version
-                    );
-                }
-                CACHE_REF.compareAndSet(this, Mono.justOrEmpty(cached), null);
-                return false;
-            }
+            return true;
         }
 
-        boolean setValue(Sinks.One<Value> await, Disposable loading, int version, Value value) {
-            updateTime();
-
-            boolean success = updateValue(version, value);
-            Value cached = CACHED.get(this);
-
-            dispose(await, loading, cached == null ? value : cached);
-
-            return success;
-        }
-
-        Mono<Value> reload(Mono<Object> loader) {
-            for (; ; ) {
-                @SuppressWarnings("all")
-                Sinks.One<Value> await = AWAIT.get(this);
-                if (await != null) {
-                    return await.asMono();
+        Mono<Value> reload(Mono<Object> fallback) {
+            Loader next;
+            synchronized (this) {
+                if (loading != null) {
+                    return loading.result.asMono();
                 }
-                if (AWAIT.compareAndSet(this, null, await = Sinks.one())) {
-                    @SuppressWarnings("all")
-                    Mono<Value> ref = await.asMono();
-                    CACHE_REF.set(this, ref);
-                    Loader _loader = new Loader(this.version);
-                    Disposable old = CACHE_LOADING.getAndSet(this, _loader);
-                    if (old != null) {
-                        old.dispose();
-                    }
-                    clusterCache
-                        .get(key)
-                        .switchIfEmpty(loader)
-                        .subscribe(_loader);
+                // 等待进入临界区时，写入或另一轮回源可能已经完成。
+                if (ref != null && !isExpired()) {
+                    updateTime();
                     return ref;
                 }
-
+                next = new Loader(version);
+                loading = next;
+                ref = next.result.asMono();
             }
+            Mono.defer(() -> clusterCache.get(key))
+                .switchIfEmpty(fallback)
+                .subscribe(next);
+            return next.result.asMono();
         }
 
-        void clear(Value value) {
-            Value val = CACHED.get(this);
-            if (val == null) {
-                val = value;
+        void clear(Value fallback) {
+            Loader previous;
+            Value value;
+            synchronized (this) {
+                previous = loading;
+                value = cached == null ? fallback : cached;
+                ref = null;
+                version++;
+                loading = null;
             }
-            dispose(val);
-            //  cached = null;
-            CACHE_REF.set(this, null);
-            CACHE_VERSION.incrementAndGet(this);
-        }
-
-        void dispose(Sinks.One<Value> sink, Disposable loading, Value value) {
-            if (sink != null) {
-                AWAIT.compareAndSet(this, sink, null);
-                if (value == null || value.get() == null) {
-                    sink.emitEmpty(Reactors.emitFailureHandler());
-                } else {
-                    sink.emitValue(value, Reactors.emitFailureHandler());
-                }
+            if (previous != null) {
+                previous.cancelWith(value);
             }
-            if (loading != null) {
-                CACHE_LOADING.compareAndSet(this, loading, null);
-                loading.dispose();
-            }
-        }
-
-        void dispose(Value value) {
-            dispose(await(), CACHE_LOADING.get(this), value);
-        }
-
-        void error(Throwable error) {
-            LocalCacheClusterConfigStorage.this.error(error);
-            Value cached = CACHED.get(this);
-            @SuppressWarnings("all")
-            Sinks.One<Value> await = AWAIT.getAndSet(Cache.this, null);
-            if (await != null) {
-                if (cached != null) {
-                    log.warn("load cache [{} {}] failed,use cached value:{} ,ver:{}", id, key, cached, version, error);
-                    if (cached.get() == null) {
-                        await.emitEmpty(Reactors.emitFailureHandler());
-                    } else {
-                        await.emitValue(cached, Reactors.emitFailureHandler());
-                    }
-                } else {
-                    await.emitError(error, Reactors.emitFailureHandler());
-                }
-            }
-            clear(cached);
-        }
-
-        @SuppressWarnings("all")
-        Sinks.One<Value> await() {
-            return AWAIT.get(this);
         }
 
         @RequiredArgsConstructor
         private class Loader extends BaseSubscriber<Object> {
             private final int loadingVersion;
-            private boolean hasValue;
+            private final Sinks.One<Value> result = Sinks.one();
 
-            @Override
-            protected void hookOnSubscribe(@Nonnull Subscription subscription) {
-                log.trace("loading cache `{}` key `{}`", id, key);
-                super.hookOnSubscribe(subscription);
+            void cancelWith(Value value) {
+                try {
+                    dispose();
+                } finally {
+                    complete(value);
+                }
+            }
+
+            void complete(Value value) {
+                if (value == null || value == NULL) {
+                    result.tryEmitEmpty();
+                } else {
+                    result.tryEmitValue(value);
+                }
             }
 
             @Override
             protected void hookOnNext(@Nonnull Object value) {
-                hasValue = true;
-                if (!setValue(await(), this, loadingVersion, value)) {
-                    //版本不一致,清空缓存,下次重新加载最新数据.
-                    clear(Value.simple(value));
-                }
+                setValue(this, loadingVersion, value);
             }
 
             @Override
             protected void hookOnComplete() {
-                Sinks.One<Value> await = await();
-                if (await == null) {
-                    return;
+                if (loading == this) {
+                    setValue(this, loadingVersion, null);
                 }
-                if (!hasValue && loadingVersion == CACHE_VERSION.get(Cache.this)) {
-                    setValue(await, this, loadingVersion, null);
+            }
+
+            @Override
+            protected void hookOnError(@Nonnull Throwable error) {
+                Value fallback;
+                synchronized (Cache.this) {
+                    if (loading != this) {
+                        return;
+                    }
+                    LocalCacheClusterConfigStorage.this.error(error);
+                    fallback = cached;
+                    ref = null;
+                    version++;
+                    loading = null;
+                }
+                if (fallback == null) {
+                    result.tryEmitError(error);
                 } else {
-                    Cache.this.dispose(await, this, CACHED.get(Cache.this));
+                    log.warn("load cache [{} {}] failed, use cached value, ver:{}", id, key, loadingVersion, error);
+                    complete(fallback);
                 }
-            }
-
-            @Override
-            protected void hookOnError(@Nonnull Throwable throwable) {
-                Cache.this.error(throwable);
-            }
-
-            @Override
-            protected void hookFinally(@Nonnull SignalType type) {
-                CACHE_LOADING.compareAndSet(Cache.this, this, null);
             }
         }
     }

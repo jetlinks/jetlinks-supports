@@ -12,6 +12,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
+import reactor.test.util.RaceTestUtils;
 
 import java.time.Duration;
 import java.util.AbstractMap;
@@ -22,6 +23,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -310,49 +312,69 @@ public class LocalCacheClusterConfigStorageTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void testAwaitLeakOnCompleteMismatch() {
-        ClusterCache<String, Object> clusterCache = mock(ClusterCache.class);
-        EventBusStorageManager manager = mock(EventBusStorageManager.class);
-        when(manager.doNotify(any())).thenReturn(Mono.empty());
+    public void writeCompletesSharedReadersAndPublishesBeforeCancellation() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        Sinks.One<Object> response = Sinks.one();
+        AtomicReference<Value> duringCancel = new AtomicReference<>();
+        when(remote.get("key")).thenReturn(response.asMono().doOnCancel(() ->
+            duringCancel.set(storage.getConfig("key").toFuture().getNow(null))));
+        when(remote.put("key", "updated")).thenReturn(Mono.just(true));
 
-        LocalCacheClusterConfigStorage storage = new LocalCacheClusterConfigStorage(
-            "test",
-            manager,
-            clusterCache,
-            -1,
-            null,
-            new ConcurrentHashMap<>()
-        );
+        CompletableFuture<Value> first = storage.getConfig("key").toFuture();
+        CompletableFuture<Value> second = storage.getConfig("key").toFuture();
+        CompletableFuture<Value> cancelled = storage.getConfig("key").toFuture();
+        cancelled.cancel(false);
+        assertFalse(first.isDone());
+        assertFalse(second.isDone());
 
-        // 模拟一个加载缓慢的空配置
-        when(clusterCache.get(anyString())).thenReturn(Mono.empty().delaySubscription(Duration.ofMillis(100)));
+        storage.setConfig("key", "updated").block(Duration.ofSeconds(2));
+        response.tryEmitValue("stale");
 
-        Mono<Value> result = storage.getConfig("test_key");
+        assertNotNull(duringCancel.get());
+        assertEquals("updated", duringCancel.get().get());
+        assertSame(duringCancel.get(), first.getNow(null));
+        assertSame(duringCancel.get(), second.getNow(null));
+        assertTrue(cancelled.isCancelled());
+        verify(remote, times(1)).get("key");
+    }
 
-        // 1. 触发第一次获取，进入 reload 流程
-        result.subscribe();
-
-        when(clusterCache.put(anyString(), any())).thenReturn(Mono.just(true));
-
-        // 等待 Loader(0) 启动
-        try {
-            Thread.sleep(50);
-        } catch (InterruptedException ignore) {
+    @Test
+    @SuppressWarnings("unchecked")
+    public void racingReadAndCacheFillAlwaysTerminate() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        AtomicReference<Sinks.One<Object>> response = new AtomicReference<>();
+        when(remote.get("key")).thenAnswer(ignore -> response.get().asMono());
+        for (int i = 0; i < 1000; i++) {
+            LocalCacheClusterConfigStorage.Cache entry = storage.new Cache("key");
+            response.set(Sinks.one());
+            AtomicReference<CompletableFuture<Value>> read = new AtomicReference<>();
+            RaceTestUtils.race(() -> read.set(entry.getRef(Mono.empty()).toFuture()),
+                               () -> entry.setValue(0, "updated"));
+            // 写入和回源均已结束。被替换的加载即使收不到回源响应，也必须通知所有读者。
+            response.get().tryEmitValue("updated");
+            assertTrue("reader stranded in round " + i, read.get().isDone());
+            assertEquals("updated", read.get().join().get());
+            assertNull(entry.loading);
         }
+    }
 
-        // 2. 触发 version 变更。这会增加版本号并清空 version=0 对应的 await。
-        // 但 Loader(0) 内部仍然持有 version=0，并在 100ms 后完成。
-        storage.setConfig("test_key", "value").block();
+    @Test
+    @SuppressWarnings("unchecked")
+    public void synchronousLoadFailureDoesNotStrandTheNextRead() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        LocalCacheClusterConfigStorage storage = createStorage(remote);
+        IllegalStateException failure = new IllegalStateException("load failed");
+        when(remote.get("key")).thenThrow(failure).thenReturn(Mono.just("retry"));
 
-        // 3. 验证之前的 result (Loader(0)) 是否能正确完成。
-        // 在修复前，它会因为 version mismatch 而既不完成也不报错，导致 StepVerifier 超时。
-        // 现在修复后，因为 setConfig 触发了 setValue(version, value)，这会 emitValue("value") 到 await。
-        // 所以这里应该收到 "value" 而不是直接 Complete。
-        StepVerifier.create(result)
-                    .expectSubscription()
-                    .expectNextMatches(v -> "value".equals(v.asString()))
+        StepVerifier.create(storage.getConfig("key"))
+                    .expectErrorMatches(error -> error == failure)
+                    .verify(Duration.ofSeconds(2));
+        StepVerifier.create(storage.getConfig("key"))
+                    .expectNextMatches(value -> "retry".equals(value.get()))
                     .expectComplete()
-                    .verify(Duration.ofMillis(500));
+                    .verify(Duration.ofSeconds(2));
     }
 
     @Test
