@@ -1,5 +1,7 @@
 package org.jetlinks.supports.config;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.collect.Collections2;
 import lombok.Getter;
 import lombok.Setter;
@@ -29,6 +31,7 @@ import javax.management.openmbean.CompositeData;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryUsage;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
@@ -46,9 +49,14 @@ import java.util.stream.Collectors;
 @Slf4j
 public class EventBusStorageManager implements ConfigStorageManager, ConfigStorageCacheNotifier, Disposable {
 
+    // 乐观估算每个 Storage 2 KiB，实际占用随字段和值大小变化，由 cleanup 根据堆水位收缩。
+    public static final long DEFAULT_MAX_CACHE_SIZE = Math.max(1, Runtime.getRuntime().maxMemory() / 2048);
+
     static final String NOTIFY_TOPIC = "/_sys/cluster_cache";
     private final AtomicBoolean CLUSTER_SUBSCRIBER = new AtomicBoolean();
     final ConcurrentMap<String, LocalCacheClusterConfigStorage> cache;
+    private final Cache<String, LocalCacheClusterConfigStorage> boundedCache;
+    private final long maxCacheSize;
 
     private final Disposable.Composite disposable = Disposables.composite();
 
@@ -82,11 +90,24 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
     public EventBusStorageManager(ClusterManager clusterManager,
                                   EventBus eventBus,
                                   long ttl) {
-        this.cache = new ConcurrentHashMap<>();
+        this(clusterManager, eventBus, ttl, DEFAULT_MAX_CACHE_SIZE);
+    }
+
+    /**
+     * @param maxCacheSize 本地 Storage 数量硬上限；0 表示不保留本地缓存，不影响后端配置。
+     */
+    public EventBusStorageManager(ClusterManager clusterManager,
+                                  EventBus eventBus,
+                                  long ttl,
+                                  long maxCacheSize) {
+        this.boundedCache = Caffeine.newBuilder()
+            .maximumSize(maxCacheSize)
+            .<String, LocalCacheClusterConfigStorage>evictionListener((id, storage, cause) -> storage.disableLocalCache())
+            .build();
+        this.cache = boundedCache.asMap();
+        this.maxCacheSize = maxCacheSize;
         this.eventBus = eventBus;
-        Consumer<LocalCacheClusterConfigStorage> removeHandler = store -> {
-            this.cache.remove(store.id, store);
-        };
+        Consumer<LocalCacheClusterConfigStorage> removeHandler = this::removeStorage;
         storageBuilder = id -> {
             return new LocalCacheClusterConfigStorage(
                 id,
@@ -95,17 +116,10 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
                 ttl,
                 removeHandler);
         };
-        if (ttl > 0) {
-            Scheduler scheduler = Schedulers
-                .newSingle("configs-storage-cleaner");
-            disposable.add(scheduler);
-            //间隔60秒 清理一次过期数据
-            disposable.add(scheduler.schedulePeriodically(
-                this::cleanup,
-                120,
-                60,
-                TimeUnit.SECONDS));
-        }
+        Scheduler scheduler = Schedulers.newSingle("configs-storage-cleaner");
+        disposable.add(scheduler);
+        //间隔60秒 清理过期数据并调整容量，未设置 TTL 时仍维护容量。
+        disposable.add(scheduler.schedulePeriodically(this::cleanup, 60, 60, TimeUnit.SECONDS));
     }
 
     @SuppressWarnings("all")
@@ -113,10 +127,10 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
                                   EventBus eventBus,
                                   Supplier<ConcurrentMap<String, Object>> cacheSupplier) {
         this.eventBus = eventBus;
+        this.boundedCache = null;
+        this.maxCacheSize = -1;
         this.cache = (ConcurrentMap) cacheSupplier.get();
-        Consumer<LocalCacheClusterConfigStorage> removeHandler = store -> {
-            this.cache.remove(store.id, store);
-        };
+        Consumer<LocalCacheClusterConfigStorage> removeHandler = this::removeStorage;
         storageBuilder = id -> new LocalCacheClusterConfigStorage(
             id,
             this,
@@ -124,6 +138,12 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
             -1,
             removeHandler,
             (Map) cacheSupplier.get());
+    }
+
+    private void removeStorage(LocalCacheClusterConfigStorage storage) {
+        if (cache.remove(storage.id, storage) && boundedCache != null) {
+            storage.disableLocalCache();
+        }
     }
 
     private Disposable subscribeCluster() {
@@ -162,7 +182,8 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
 
     Mono<Void> doNotify(CacheNotify notify) {
         return Mono.defer(() -> {
-            notifyListeners(notify);
+            // 写入方可能已被容量淘汰，仍需使同名的新 Storage 失效。
+            handleNotify(notify);
             if (notifyTopics.length == 1) {
                 return eventBus
                     .publish(notifyTopics[0], notify)
@@ -215,13 +236,34 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
     }
 
     void cleanup() {
+        MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+        cleanup(heap.getMax() > 0 ? (double) heap.getUsed() / heap.getMax() : Double.NaN);
+    }
+
+    synchronized void cleanup(double heapUsageRatio) {
         cache
             .forEach((key, value) -> {
                 value.cleanup();
                 if (value.isEmpty()) {
-                    cache.remove(key, value);
+                    removeStorage(value);
                 }
             });
+        if (boundedCache != null) {
+            boundedCache.policy().eviction().ifPresent(eviction -> {
+                long current = eviction.getMaximum();
+                long next = current;
+                if (heapUsageRatio >= 0.80) {
+                    long size = Math.min(current, boundedCache.estimatedSize());
+                    next = Math.min(current, Math.max(1, size - Math.max(1, size / 4)));
+                } else if (heapUsageRatio < 0.65) {
+                    next = current + Math.min(maxCacheSize - current, Math.max(1, current / 4));
+                }
+                if (next != current) {
+                    eviction.setMaximum(next);
+                }
+            });
+            boundedCache.cleanUp();
+        }
     }
 
     @Override
@@ -256,13 +298,22 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
         }
 
         @Override
+        public long getCacheMaximumSize() {
+            return boundedCache == null ? -1 : boundedCache.policy().eviction().get().getMaximum();
+        }
+
+        @Override
         public void cleanup() {
             EventBusStorageManager.this.cleanup();
         }
 
         @Override
         public void clean() {
-            cache.clear();
+            if (boundedCache == null) {
+                cache.clear();
+            } else {
+                cache.values().forEach(EventBusStorageManager.this::removeStorage);
+            }
         }
 
         @Override
@@ -341,6 +392,9 @@ public class EventBusStorageManager implements ConfigStorageManager, ConfigStora
         CompositeData[] inspect(String storageId, int maxKeys);
 
         long getCacheSize();
+
+        /** 当前本地 Storage 容量；自定义 Map supplier 返回 -1。 */
+        long getCacheMaximumSize();
 
         void cleanup();
 
