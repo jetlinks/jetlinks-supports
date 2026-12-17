@@ -33,7 +33,6 @@ import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
-import reactor.function.Function5;
 import reactor.util.context.ContextView;
 
 import javax.management.InstanceAlreadyExistsException;
@@ -147,15 +146,7 @@ public class InternalEventBus implements EventBus {
 
     @Override
     public <T> Mono<Long> publish(String topic, Publisher<T> event) {
-
-        return doPublish(
-            topic,
-            event,
-            (t, e, p, s, f) -> Flux
-                .from(e)
-                .flatMap(val -> publishFromLocal(t, val, p, s, f))
-                .then(),
-            sub -> true);
+        return publish((CharSequence) topic, event);
     }
 
     @Override
@@ -167,45 +158,26 @@ public class InternalEventBus implements EventBus {
 
     @Override
     public <T> Mono<Long> publish(String topic, T event) {
-        return doPublish(topic,
-                         event,
-                         this::publishFromLocal,
-                         sub -> true);
+        return publish((CharSequence) topic, event);
     }
 
     @Override
     public <T> Mono<Long> publish(CharSequence topic, T event) {
-        return doPublish(topic,
-                         event,
-                         this::publishFromLocal,
-                         sub -> true);
+        return new EventPublisher<>(this, topic, event, this::publishFromLocal);
     }
 
     @Override
     public <T> Mono<Long> publish(CharSequence topic, Publisher<T> event) {
-
-        return doPublish(
-            topic,
-            event,
-            (t, e, p, s, f) -> Flux
-                .from(e)
-                .flatMap(val -> publishFromLocal(t, val, p, s, f))
-                .then(),
-            sub -> true);
+        return new EventPublisher<>(this, topic, event, (t, source, subs, published, ctx) -> Flux
+            .from(source)
+            .flatMap(value -> publishFromLocal(t, value, subs, published, ctx))
+            .then());
     }
-
 
     @Override
     public <T> Mono<Long> publish(CharSequence topic, Supplier<T> event) {
-        return doPublish(
-            topic,
-            event,
-            (t,
-             e,
-             p,
-             s,
-             f) -> publishFromLocal(t, e.get(), p, s, f),
-            sub -> sub.hasFeature(Subscription.Feature.local));
+        return new EventPublisher<>(this, topic, event, (t, source, subs, published, ctx) ->
+            publishFromLocal(t, source.get(), subs, published, ctx));
     }
 
     private Mono<Void> doPublish0(CharSequence topic,
@@ -300,19 +272,6 @@ public class InternalEventBus implements EventBus {
 
         return doPublish0(topic, payload, subs, published, ctx);
     }
-
-    private <T> Mono<Long> doPublish(CharSequence topic,
-                                     T arg,
-                                     Function5<CharSequence,
-                                         T,
-                                         Collection<SubscriptionInfo>,
-                                         Map<CharSequence, String>,
-                                         ContextView,
-                                         Mono<Void>> handler,
-                                     EventPublisher.SubscriptionFilter predicate) {
-        return new EventPublisher<>(this, topic, predicate, arg, handler);
-    }
-
 
     @EqualsAndHashCode(
         of = {"id", "subscriber0", "topicRef"},

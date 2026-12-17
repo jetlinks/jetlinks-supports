@@ -5,6 +5,7 @@ import org.jetlinks.core.Value;
 import org.jetlinks.core.Values;
 import org.jetlinks.core.cluster.ClusterCache;
 import org.jetlinks.core.utils.RecyclerUtils;
+import org.jetlinks.supports.cluster.SnapshotClusterCache;
 import org.jetlinks.supports.event.InternalEventBus;
 import org.junit.Test;
 import reactor.core.Disposable;
@@ -456,6 +457,90 @@ public class LocalCacheClusterConfigStorageTest {
         single.tryEmitValue("fresh");
         assertEquals("fresh", reader.getNow(null).get());
         assertEquals("fresh", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+    }
+
+    @Test
+    public void onlyConfirmedWarmWritesRetainSnapshots() {
+        SnapshotClusterCache<String, Object> remote = mock(SnapshotClusterCache.class);
+        when(remote.get("key")).thenReturn(Mono.just("old"), Mono.just("stored"));
+        Sinks.One<Object> ack = Sinks.one();
+        when(remote.putAndGetSnapshot("key", "new")).thenReturn(ack.asMono());
+        var storage = createStorage(remote);
+        assertEquals("old", storage.getConfig("key").block().get());
+        var result = storage.setConfigs(Map.of("key", "new")).toFuture();
+        assertEquals("old", storage.getConfig("key").block().get());
+        ack.tryEmitValue("snapshot");
+        assertEquals(Boolean.TRUE, result.getNow(null));
+        assertEquals("snapshot", storage.getConfig("key").block().get());
+        verify(remote, times(1)).get("key");
+
+        when(remote.putAndGetSnapshot("key", "stored")).thenReturn(Mono.empty());
+        assertTrue(storage.setConfig("key", "stored").block());
+        assertEquals("stored", storage.getConfig("key").block().get());
+        verify(remote, times(2)).get("key");
+    }
+
+    @Test
+    public void lateAcknowledgementCannotReviveAnInvalidatedEntry() {
+        SnapshotClusterCache<String, Object> remote = mock(SnapshotClusterCache.class);
+        when(remote.get("k")).thenReturn(Mono.just("old"), Mono.just("other"));
+        Sinks.One<Object> ack = Sinks.one();
+        when(remote.putAndGetSnapshot("k", "mine")).thenReturn(ack.asMono());
+        var storage = createStorage(remote);
+        assertEquals("old", storage.getConfig("k").block().get());
+        var write = storage.setConfig("k", "mine").toFuture();
+        storage.clearLocalCache(CacheNotify.expires("test", List.of("k")));
+        assertEquals("other", storage.getConfig("k").block().get());
+        ack.tryEmitValue("mine");
+        assertEquals(Boolean.TRUE, write.getNow(null));
+        assertEquals("other", storage.getConfig("k").block().get());
+    }
+
+    @Test
+    public void overlappingWritesReloadTheStoredWinnerRegardlessOfAcknowledgementOrder() {
+        for (boolean reverse : List.of(false, true)) {
+            SnapshotClusterCache<String, Object> remote = mock(SnapshotClusterCache.class);
+            when(remote.get("k")).thenReturn(Mono.just("old"), Mono.just("two"));
+            var storage = createStorage(remote);
+            assertEquals("old", storage.getConfig("k").block().get());
+            Sinks.One<Object> one = Sinks.one();
+            Sinks.One<Boolean> two = Sinks.one();
+            when(remote.putAndGetSnapshot("k", "one")).thenReturn(one.asMono());
+            when(remote.put("k", "two")).thenReturn(two.asMono());
+            var first = storage.setConfig("k", "one").toFuture();
+            var second = storage.setConfig("k", "two").toFuture();
+            if (reverse) two.tryEmitValue(false);
+            one.tryEmitValue("one");
+            if (!reverse) two.tryEmitValue(false);
+            assertEquals(Boolean.TRUE, first.getNow(null));
+            assertEquals(Boolean.TRUE, second.getNow(null));
+            assertEquals("two", storage.getConfig("k").block().get());
+            verify(remote, times(2)).get("k");
+        }
+    }
+
+    @Test
+    public void cancelledFailedOrUnpublishedSnapshotsAreInvalidated() {
+        SnapshotClusterCache<String, Object> remote = mock(SnapshotClusterCache.class);
+        when(remote.get("k")).thenReturn(Mono.just("a"), Mono.just("b"), Mono.just("c"), Mono.just("d"));
+        var pending = Sinks.one();
+        when(remote.putAndGetSnapshot("k", "new"))
+            .thenReturn(pending.asMono(), Mono.error(new IllegalArgumentException()), Mono.just("new"));
+        EventBusStorageManager manager = mock(EventBusStorageManager.class);
+        when(manager.doNotify(any())).thenReturn(Mono.error(new IllegalStateException()));
+        var storage = new LocalCacheClusterConfigStorage("test", manager, remote, -1, null);
+        Mono<Boolean> change = storage.setConfig("k", "new");
+        assertEquals("a", storage.getConfig("k").block().get());
+        var write = change.toFuture();
+        assertEquals(1, pending.currentSubscriberCount());
+        assertTrue(write.cancel(false));
+        assertEquals(0, pending.currentSubscriberCount());
+        assertEquals("b", storage.getConfig("k").block().get());
+        change.as(StepVerifier::create).expectError(IllegalArgumentException.class).verify(Duration.ofSeconds(2));
+        assertEquals("c", storage.getConfig("k").block().get());
+        change.as(StepVerifier::create).expectError(IllegalStateException.class).verify(Duration.ofSeconds(2));
+        assertEquals("d", storage.getConfig("k").block().get());
+        verify(manager, times(1)).doNotify(any());
     }
 
     private static LocalCacheClusterConfigStorage createStorage(ClusterCache<String, Object> clusterCache) {

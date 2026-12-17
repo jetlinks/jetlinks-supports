@@ -1,6 +1,5 @@
 package org.jetlinks.supports.event;
 
-import com.google.common.collect.Sets;
 import io.netty.util.concurrent.FastThreadLocal;
 import io.netty.util.internal.ThreadLocalRandom;
 import jakarta.annotation.Nonnull;
@@ -64,7 +63,6 @@ class EventPublisher<T> extends Mono<Long> implements Consumer<Topic<Subscriptio
 
     private final InternalEventBus parent;
     private final CharSequence topic;
-    private final SubscriptionFilter predicate;
     private final T target;
     private final Function5<CharSequence, T, Collection<InternalEventBus.SubscriptionInfo>, Map<CharSequence, String>, ContextView, Mono<Void>> handler;
 
@@ -93,7 +91,7 @@ class EventPublisher<T> extends Mono<Long> implements Consumer<Topic<Subscriptio
             if (CollectionUtils.isEmpty(readyToPub)) {
                 return Collections.emptySet();
             }
-            return new HashSet<>(Sets.filter(readyToPub, predicate::ready));
+            return new HashSet<>(readyToPub);
         } finally {
             readyToPub.clear();
             shared.clear();
@@ -143,7 +141,8 @@ class EventPublisher<T> extends Mono<Long> implements Consumer<Topic<Subscriptio
             return;
         }
         for (SubscriptionInfo sub : subscriptions) {
-            if (!predicate.prepare(sub)) {
+            // 在选择共享订阅者前排除仅订阅集群消息的处理器。
+            if (!sub.hasFeature(Subscription.Feature.local) && sub.hasFeature(Subscription.Feature.broker)) {
                 continue;
             }
             //共享订阅时,添加到缓存,最后再处理
@@ -317,12 +316,4 @@ class EventPublisher<T> extends Mono<Long> implements Consumer<Topic<Subscriptio
         }
     }
 
-    interface SubscriptionFilter {
-
-        boolean prepare(SubscriptionInfo info);
-
-        default boolean ready(SubscriptionInfo info) {
-            return true;
-        }
-    }
 }

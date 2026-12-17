@@ -12,6 +12,7 @@ import org.jetlinks.core.config.ConfigStorage;
 import org.jetlinks.core.device.DeviceConfigKey;
 import org.jetlinks.core.utils.Reactors;
 import org.jetlinks.core.utils.RecyclerUtils;
+import org.jetlinks.supports.cluster.SnapshotClusterCache;
 import org.springframework.util.CollectionUtils;
 import reactor.core.publisher.BaseSubscriber;
 import reactor.core.publisher.Mono;
@@ -30,6 +31,7 @@ import javax.management.openmbean.SimpleType;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 @Slf4j
 public class LocalCacheClusterConfigStorage implements ConfigStorage {
@@ -290,7 +292,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         if (CollectionUtils.isEmpty(values)) {
             return Reactors.ALWAYS_TRUE;
         }
-        return Mono.defer(() -> write(values, clusterCache.putAll(values)));
+        return Mono.defer(() -> write(values, () -> clusterCache.putAll(values)));
     }
 
     @Override
@@ -301,10 +303,33 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         if (value == null) {
             return remove(key);
         }
-        return Mono.defer(() -> write(Collections.singletonMap(key, value), clusterCache.put(key, value)));
+        return Mono.defer(() -> write(Collections.singletonMap(key, value), () -> clusterCache.put(key, value)));
     }
 
-    private Mono<Boolean> write(Map<String, Object> values, Mono<Boolean> operation) {
+    private Mono<Boolean> write(Map<String, Object> values, Supplier<Mono<Boolean>> operation) {
+        // 通知在写入确认后才发布，不能持有调用方可变的 keySet 视图。
+        CacheNotify changed = CacheNotify.expires(id, new ArrayList<>(values.keySet()));
+        return Mono.defer(() -> writeAndRetain(values, operation))
+            .flatMap(retained -> retained ? manager.doNotify(changed) : notify(changed))
+            .thenReturn(true)
+            .doOnError(error -> clearLocalCache(changed))
+            .doOnCancel(() -> clearLocalCache(changed));
+    }
+
+    // 返回值仅表示是否保留了本机副本。覆盖已有 Redis 字段返回 false 仍然是写入成功。
+    private Mono<Boolean> writeAndRetain(Map<String, Object> values, Supplier<Mono<Boolean>> operation) {
+        if (values.size() == 1 && clusterCache instanceof SnapshotClusterCache<String, Object> snapshots) {
+            Map.Entry<String, Object> entry = values.entrySet().iterator().next();
+            Cache cache = caches.get(entry.getKey());
+            if (cache != null && entry.getValue() != null && cache.beginWrite()) {
+                int version = cache.version;
+                return snapshots.putAndGetSnapshot(cache.key, entry.getValue())
+                    .map(value -> caches.get(cache.key) == cache && cache.setValue(null, version, value, false))
+                    .defaultIfEmpty(false)
+                    .doOnNext(ignored -> cache.writing = false);
+            }
+        }
+
         // 只交接写入前已存在的加载。迟到的确认不能取消失效后新建的任务。
         Map<String, Cache.Loader> active = null;
         for (String key : values.keySet()) {
@@ -317,19 +342,14 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                 active.put(key, loader);
             }
         }
+        if (active == null) {
+            return operation.get().thenReturn(false);
+        }
         Map<String, Cache.Loader> pending = active;
-        CacheNotify changed = CacheNotify.expires(id, values.keySet());
-        // Redis HSET 更新已有字段也可能返回 false。沿用成功完成即确认的存储契约。
-        return operation
-            .doOnError(error -> clearLocalCache(changed))
-            .doOnCancel(() -> clearLocalCache(changed))
-            .then(Mono.defer(() -> {
-                if (pending != null) {
-                    pending.forEach((key, loader) -> loader.written(values.get(key)));
-                }
-                return notify(changed);
-            }))
-            .thenReturn(true);
+        return operation.get().then(Mono.fromSupplier(() -> {
+            pending.forEach((key, loader) -> loader.written(values.get(key)));
+            return false;
+        }));
     }
 
     @Override
@@ -466,6 +486,20 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
         volatile Mono<Value> ref;
         volatile Loader loading;
+        private volatile boolean writing;
+
+        private synchronized boolean beginWrite() {
+            if (writing) {
+                // 重叠写无法从确认顺序推断实际落库顺序，两次写都不能保留此条目。
+                caches.remove(key, this);
+                return false;
+            }
+            if (ref == null || isExpired()) {
+                return false;
+            }
+            writing = true;
+            return true;
+        }
 
         @Override
         public String toString() {

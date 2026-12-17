@@ -1,7 +1,7 @@
 package org.jetlinks.supports.cluster.redis;
 
-import org.jetlinks.core.cluster.ClusterCache;
 import org.jetlinks.core.utils.Reactors;
+import org.jetlinks.supports.cluster.SnapshotClusterCache;
 import org.springframework.data.redis.core.ReactiveHashOperations;
 import org.springframework.data.redis.core.ReactiveRedisOperations;
 import org.springframework.util.CollectionUtils;
@@ -11,7 +11,7 @@ import reactor.core.publisher.Mono;
 import java.util.*;
 import java.util.stream.Collectors;
 
-public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
+public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V> {
 
     private static final java.nio.ByteBuffer COMPARE_AND_SET = java.nio.ByteBuffer.wrap((
         "local old=redis.call('HGET',KEYS[1],ARGV[1]); "
@@ -67,6 +67,23 @@ public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
     }
 
     @Override
+    public Mono<V> putAndGetSnapshot(K key, V value) {
+        return Mono.defer(() -> {
+            var context = redis.getSerializationContext();
+            var codec = context.<V>getHashValueSerializationPair();
+            var bytes = codec.write(value);
+            // 使用实际写入的字节，避免确认期间调用方修改原对象。覆盖已有字段返回 false 也算成功。
+            return redis.execute(connection -> connection.hashCommands().hSet(
+                    context.getKeySerializationPair().write(redisKey),
+                    context.getHashKeySerializationPair().write(key), bytes.duplicate()))
+                .next()
+                .flatMap(ignored -> Mono.fromCallable(() -> codec.read(bytes))
+                    // 写入已完成，解码失败只放弃本机复用，仍需发送失效通知。
+                    .onErrorComplete());
+        });
+    }
+
+    @Override
     public Mono<Boolean> putIfAbsent(K key, V value) {
         return hash.putIfAbsent(redisKey, key, value);
     }
@@ -80,7 +97,7 @@ public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
     @SuppressWarnings("unchecked")
     public Mono<Boolean> clearExcept(K key, V expected, Collection<K> retainedKeys) {
         return Mono.defer(() -> {
-            if (redis == null) return ClusterCache.super.clearExcept(key, expected, retainedKeys);
+            if (redis == null) return SnapshotClusterCache.super.clearExcept(key, expected, retainedKeys);
             var context = redis.getSerializationContext();
             var field = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashKeySerializationPair();
             var value = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashValueSerializationPair();
@@ -100,7 +117,7 @@ public class RedisClusterCache<K, V> implements ClusterCache<K, V> {
     @SuppressWarnings("unchecked")
     public Mono<Boolean> compareAndSet(K key, V expected, Map<? extends K, ? extends V> updates) {
         return Mono.defer(() -> {
-            if (redis == null) return ClusterCache.super.compareAndSet(key, expected, updates);
+            if (redis == null) return SnapshotClusterCache.super.compareAndSet(key, expected, updates);
             if (!updates.containsKey(key)) throw new IllegalArgumentException("comparison key missing from update");
             var context = redis.getSerializationContext();
             var field = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashKeySerializationPair();
