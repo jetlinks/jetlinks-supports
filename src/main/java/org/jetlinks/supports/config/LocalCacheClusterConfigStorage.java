@@ -274,8 +274,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
     @Override
     public Mono<Boolean> compareAndSet(String key, Object expected, Map<String, Object> updates) {
-        return clusterCache.compareAndSet(key, expected, updates)
-            .flatMap(changed -> afterCompare(changed, CacheNotify.expires(id, updates.keySet())));
+        return Mono.defer(() -> write(updates, () -> clusterCache.compareAndSet(key, expected, updates), key, expected));
     }
 
     private Mono<Boolean> afterCompare(boolean changed, CacheNotify event) {
@@ -307,27 +306,40 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     }
 
     private Mono<Boolean> write(Map<String, Object> values, Supplier<Mono<Boolean>> operation) {
+        return write(values, operation, null, null);
+    }
+
+    private Mono<Boolean> write(Map<String, Object> values, Supplier<Mono<Boolean>> operation,
+                                String compareKey, Object expected) {
         // 通知在写入确认后才发布，不能持有调用方可变的 keySet 视图。
         CacheNotify changed = CacheNotify.expires(id, new ArrayList<>(values.keySet()));
-        return Mono.defer(() -> writeAndRetain(values, operation))
-            .flatMap(retained -> retained ? manager.doNotify(changed) : notify(changed))
-            .thenReturn(true)
+        return Mono.defer(() -> writeAndRetain(values, operation, compareKey, expected))
+            .flatMap(retained -> (retained ? manager.doNotify(changed) : notify(changed)).thenReturn(true))
+            .switchIfEmpty(Mono.defer(() -> afterCompare(false, changed)))
             .doOnError(error -> clearLocalCache(changed))
             .doOnCancel(() -> clearLocalCache(changed));
     }
 
-    // 返回值仅表示是否保留了本机副本。覆盖已有 Redis 字段返回 false 仍然是写入成功。
-    private Mono<Boolean> writeAndRetain(Map<String, Object> values, Supplier<Mono<Boolean>> operation) {
+    // 比较冲突时无结果。写入成功时返回是否保留本机副本，普通 HSET 覆盖已有值也算成功。
+    private Mono<Boolean> writeAndRetain(Map<String, Object> values, Supplier<Mono<Boolean>> operation,
+                                         String compareKey, Object expected) {
         if (values.size() == 1 && clusterCache instanceof SnapshotClusterCache<String, Object> snapshots) {
             Map.Entry<String, Object> entry = values.entrySet().iterator().next();
             Cache cache = caches.get(entry.getKey());
-            if (cache != null && entry.getValue() != null && cache.beginWrite()) {
+            if (cache != null && entry.getValue() != null
+                && (compareKey == null || compareKey.equals(cache.key)) && cache.beginWrite()) {
                 int version = cache.version;
-                return snapshots.putAndGetSnapshot(cache.key, entry.getValue())
-                    .map(value -> caches.get(cache.key) == cache && cache.setValue(null, version, value, false))
-                    .defaultIfEmpty(false)
+                Mono<Optional<Object>> snapshot = compareKey == null
+                    ? snapshots.putAndGetSnapshot(cache.key, entry.getValue()).map(Optional::of).defaultIfEmpty(Optional.empty())
+                    : snapshots.compareAndSetAndGetSnapshot(cache.key, expected, entry.getValue());
+                return snapshot
+                    .map(value -> value.isPresent() && caches.get(cache.key) == cache
+                        && cache.setValue(null, version, value.get(), false))
                     .doOnNext(ignored -> cache.writing = false);
             }
+        }
+        if (compareKey != null) {
+            return operation.get().filter(Boolean::booleanValue).map(ignored -> false);
         }
 
         // 只交接写入前已存在的加载。迟到的确认不能取消失效后新建的任务。

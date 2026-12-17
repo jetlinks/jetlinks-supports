@@ -46,8 +46,17 @@ public class EventBusStorageManagerTest {
             assertEquals(List.of("saved"), cluster.createCache(id).get("k").block());
             assertTrue(storage.setConfig("k", "replacement").block());
             assertEquals("replacement", storage.getAll().get("k"));
-            assertTrue(storage.setConfigs(Map.of("k", 1, "other", 2)).block());
+            source.add("conditional");
+            assertTrue(storage.compareAndSet("k", "replacement", Map.of("k", source)).block());
+            source.clear();
+            assertEquals(List.of("conditional"), storage.getAll().get("k"));
+            assertFalse(storage.compareAndSet("k", "replacement", Map.of("k", "stale")).block());
+            assertTrue(storage.isEmpty());
+            assertEquals(List.of("conditional"), storage.getConfig("k").block().get());
             assertEquals(3, events.size());
+
+            assertTrue(storage.setConfigs(Map.of("k", 1, "other", 2)).block());
+            assertEquals(4, events.size());
             assertTrue(storage.isEmpty());
         } finally {
             manager.dispose();

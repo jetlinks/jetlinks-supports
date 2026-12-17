@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -478,6 +479,59 @@ public class LocalCacheClusterConfigStorageTest {
         assertTrue(storage.setConfig("key", "stored").block());
         assertEquals("stored", storage.getConfig("key").block().get());
         verify(remote, times(2)).get("key");
+    }
+
+    @Test
+    public void conditionalWritesKeepOnlyConfirmedSnapshotsAndDoNotPublishConflicts() {
+        SnapshotClusterCache<String, Object> remote = mock(SnapshotClusterCache.class);
+        EventBusStorageManager manager = mock(EventBusStorageManager.class);
+        when(manager.doNotify(any())).thenReturn(Mono.empty());
+        var storage = new LocalCacheClusterConfigStorage("test", manager, remote, -1, null);
+        when(remote.get("k")).thenReturn(Mono.just("old"), Mono.just("other"), Mono.just("stored"));
+        when(remote.compareAndSetAndGetSnapshot("k", "old", "new"))
+            .thenReturn(Mono.just(Optional.of("copy")), Mono.empty());
+        when(remote.compareAndSetAndGetSnapshot("k", "other", "new"))
+            .thenReturn(Mono.just(Optional.empty()));
+
+        assertEquals("old", storage.getConfig("k").block().get());
+        var write = storage.compareAndSet("k", "old", Map.of("k", "new"));
+        assertTrue(write.block());
+        assertEquals("copy", storage.getConfig("k").block().get());
+        assertFalse(write.block());
+        assertEquals("other", storage.getConfig("k").block().get());
+        verify(manager).doNotify(any());
+
+        assertTrue(storage.compareAndSet("k", "other", Map.of("k", "new")).block());
+        assertEquals("stored", storage.getConfig("k").block().get());
+        verify(manager, times(2)).doNotify(any());
+        verify(remote, times(3)).get("k");
+    }
+
+    @Test
+    public void cancelledOrInvalidatedConditionalWritesCannotRestoreOldValues() {
+        SnapshotClusterCache<String, Object> remote = mock(SnapshotClusterCache.class);
+        var storage = createStorage(remote);
+        AtomicReference<String> stored = new AtomicReference<>("a");
+        when(remote.get("k")).thenAnswer(ignored -> Mono.just(stored.get()));
+        Sinks.One<Optional<Object>> ack = Sinks.one();
+        when(remote.compareAndSetAndGetSnapshot("k", "a", "mine"))
+            .thenReturn(ack.asMono(), Mono.never(), Mono.error(new IllegalStateException()));
+        var write = storage.compareAndSet("k", "a", Map.of("k", "mine"));
+        assertEquals("a", storage.getConfig("k").block().get());
+        var pending = write.toFuture();
+        stored.set("b");
+        storage.clearLocalCache(CacheNotify.expires("test", List.of("k")));
+        assertEquals("b", storage.getConfig("k").block().get());
+        ack.tryEmitValue(Optional.of("mine"));
+        assertEquals(Boolean.TRUE, pending.getNow(null));
+        assertEquals("b", storage.getConfig("k").block().get());
+
+        stored.set("c");
+        assertTrue(write.toFuture().cancel(false));
+        assertEquals("c", storage.getConfig("k").block().get());
+        stored.set("d");
+        write.as(StepVerifier::create).expectError(IllegalStateException.class).verify(Duration.ofSeconds(2));
+        assertEquals("d", storage.getConfig("k").block().get());
     }
 
     @Test

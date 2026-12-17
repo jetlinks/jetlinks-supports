@@ -109,13 +109,23 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V> {
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public Mono<Boolean> compareAndSet(K key, V expected, Map<? extends K, ? extends V> updates) {
+        return compareAndSet(key, expected, updates, false).hasElement();
+    }
+
+    @Override
+    public Mono<Optional<V>> compareAndSetAndGetSnapshot(K key, V expected, V value) {
+        return compareAndSet(key, expected, Collections.singletonMap(key, value), true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Mono<Optional<V>> compareAndSet(K key, V expected, Map<? extends K, ? extends V> updates,
+                                             boolean snapshot) {
         return Mono.defer(() -> {
             if (!updates.containsKey(key)) throw new IllegalArgumentException("comparison key missing from update");
             var context = redis.getSerializationContext();
             var field = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashKeySerializationPair();
-            var value = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashValueSerializationPair();
+            var value = context.<V>getHashValueSerializationPair();
             List<java.nio.ByteBuffer> args = new ArrayList<>();
             args.add(context.getKeySerializationPair().write(redisKey));
             args.add(field.write(key));
@@ -126,10 +136,17 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V> {
                 args.add(java.nio.ByteBuffer.wrap(new byte[]{v == null ? (byte) '0' : (byte) '1'}));
                 args.add(v == null ? java.nio.ByteBuffer.allocate(0) : value.write(v));
             });
+            // 单字段快照取自传给脚本的同一份字节，不能在确认后重新序列化调用方对象。
+            var written = snapshot ? args.get(args.size() - 1).duplicate() : null;
             return redis.execute(connection -> connection.scriptingCommands().<Long>eval(
                 COMPARE_AND_SET.duplicate(), org.springframework.data.redis.connection.ReturnType.INTEGER,
                 1, args.toArray(new java.nio.ByteBuffer[0])))
-                .next().map(result -> result == 1L);
+                .next()
+                .filter(result -> result == 1L)
+                .flatMap(ignored -> written == null
+                    ? Mono.just(Optional.<V>empty())
+                    : Mono.fromCallable(() -> Optional.ofNullable(value.read(written)))
+                          .onErrorReturn(Optional.empty()));
         });
     }
 
