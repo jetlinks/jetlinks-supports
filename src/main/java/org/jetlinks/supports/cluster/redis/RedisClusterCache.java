@@ -28,18 +28,14 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V> {
 
     private final ReactiveHashOperations<Object, K, V> hash;
 
-    private ReactiveRedisOperations<Object, Object> redis;
+    private final ReactiveRedisOperations<Object, Object> redis;
 
     private final String redisKey;
 
     public RedisClusterCache(String redisKey, ReactiveRedisOperations<Object, Object> redis) {
-        this(redisKey, redis.opsForHash());
-        this.redis = redis;
-    }
-
-    private RedisClusterCache(String redisKey, ReactiveHashOperations<Object, K, V> hash) {
-        this.hash = hash;
         this.redisKey = redisKey;
+        this.redis = redis;
+        this.hash = redis.opsForHash();
     }
 
     @Override
@@ -97,7 +93,6 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V> {
     @SuppressWarnings("unchecked")
     public Mono<Boolean> clearExcept(K key, V expected, Collection<K> retainedKeys) {
         return Mono.defer(() -> {
-            if (redis == null) return SnapshotClusterCache.super.clearExcept(key, expected, retainedKeys);
             var context = redis.getSerializationContext();
             var field = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashKeySerializationPair();
             var value = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashValueSerializationPair();
@@ -117,7 +112,6 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V> {
     @SuppressWarnings("unchecked")
     public Mono<Boolean> compareAndSet(K key, V expected, Map<? extends K, ? extends V> updates) {
         return Mono.defer(() -> {
-            if (redis == null) return SnapshotClusterCache.super.compareAndSet(key, expected, updates);
             if (!updates.containsKey(key)) throw new IllegalArgumentException("comparison key missing from update");
             var context = redis.getSerializationContext();
             var field = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashKeySerializationPair();

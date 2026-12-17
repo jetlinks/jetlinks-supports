@@ -520,6 +520,29 @@ public class LocalCacheClusterConfigStorageTest {
     }
 
     @Test
+    public void overlappingWriteCompletesFallbackStartedOnCachedMiss() {
+        SnapshotClusterCache<String, Object> remote = mock(SnapshotClusterCache.class);
+        when(remote.get("k")).thenReturn(Mono.empty(), Mono.just("two"));
+        Sinks.One<Object> firstAck = Sinks.one();
+        when(remote.putAndGetSnapshot("k", "one")).thenReturn(firstAck.asMono());
+        when(remote.put("k", "two")).thenReturn(Mono.just(false));
+        var storage = createStorage(remote);
+        assertNull(storage.getConfig("k").block());
+
+        var first = storage.setConfig("k", "one").toFuture();
+        Sinks.One<Object> fallback = Sinks.one();
+        var reader = storage.getConfig("k", fallback.asMono()).toFuture();
+        assertEquals(1, fallback.currentSubscriberCount());
+        assertTrue(storage.setConfig("k", "two").block());
+        assertEquals(0, fallback.currentSubscriberCount());
+        assertEquals("two", reader.getNow(null).get());
+
+        firstAck.tryEmitValue("one");
+        assertEquals(Boolean.TRUE, first.getNow(null));
+        assertEquals("two", storage.getConfig("k").block().get());
+    }
+
+    @Test
     public void cancelledFailedOrUnpublishedSnapshotsAreInvalidated() {
         SnapshotClusterCache<String, Object> remote = mock(SnapshotClusterCache.class);
         when(remote.get("k")).thenReturn(Mono.just("a"), Mono.just("b"), Mono.just("c"), Mono.just("d"));

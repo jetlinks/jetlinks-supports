@@ -342,14 +342,12 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                 active.put(key, loader);
             }
         }
+        Mono<Boolean> result = operation.get().thenReturn(false);
         if (active == null) {
-            return operation.get().thenReturn(false);
+            return result;
         }
         Map<String, Cache.Loader> pending = active;
-        return operation.get().then(Mono.fromSupplier(() -> {
-            pending.forEach((key, loader) -> loader.written(values.get(key)));
-            return false;
-        }));
+        return result.doOnNext(ignored -> pending.forEach((key, loader) -> loader.written(values.get(key))));
     }
 
     @Override
@@ -489,12 +487,15 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         private volatile boolean writing;
 
         private synchronized boolean beginWrite() {
+            if (ref == null) {
+                return false;
+            }
             if (writing) {
                 // 重叠写无法从确认顺序推断实际落库顺序，两次写都不能保留此条目。
                 caches.remove(key, this);
                 return false;
             }
-            if (ref == null || isExpired()) {
+            if (isExpired()) {
                 return false;
             }
             writing = true;
