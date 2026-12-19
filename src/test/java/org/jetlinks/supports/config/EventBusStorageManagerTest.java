@@ -14,6 +14,9 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
@@ -21,6 +24,44 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class EventBusStorageManagerTest {
+
+    @Test
+    public void redisSnapshotUsesStoredBytesAndStillNotifiesListeners() {
+        var cluster = new RedisClusterManager("snapshot", "snapshot", RedisHelper.getRedisTemplate());
+        var manager = new EventBusStorageManager(cluster, new InternalEventBus());
+        try {
+            String id = "snapshot-test";
+            var storage = (LocalCacheClusterConfigStorage) manager.getStorage(id).block();
+            storage.setConfig("k", "initial").block();
+            assertTrue(storage.isEmpty());
+            assertEquals("initial", storage.getConfig("k").block().get());
+            var events = new ArrayList<CacheNotify>();
+            manager.listenCacheNotify(events::add);
+            var source = new ArrayList<>(List.of("saved"));
+            assertTrue(storage.setConfigs(Map.of("k", source)).block());
+            source.clear();
+            assertEquals(1, events.size());
+            assertTrue(events.get(0).getKeys().contains("k"));
+            assertEquals(List.of("saved"), storage.getAll().get("k"));
+            assertEquals(List.of("saved"), cluster.createCache(id).get("k").block());
+            assertTrue(storage.setConfig("k", "replacement").block());
+            assertEquals("replacement", storage.getAll().get("k"));
+            source.add("conditional");
+            assertTrue(storage.compareAndSet("k", "replacement", Map.of("k", source)).block());
+            source.clear();
+            assertEquals(List.of("conditional"), storage.getAll().get("k"));
+            assertFalse(storage.compareAndSet("k", "replacement", Map.of("k", "stale")).block());
+            assertTrue(storage.isEmpty());
+            assertEquals(List.of("conditional"), storage.getConfig("k").block().get());
+            assertEquals(3, events.size());
+
+            assertTrue(storage.setConfigs(Map.of("k", 1, "other", 2)).block());
+            assertEquals(4, events.size());
+            assertTrue(storage.isEmpty());
+        } finally {
+            manager.dispose();
+        }
+    }
 
     @Test
     public void shouldNotifyLocalCacheListeners() {

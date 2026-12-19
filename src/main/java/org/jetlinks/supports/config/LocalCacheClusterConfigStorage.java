@@ -12,6 +12,7 @@ import org.jetlinks.core.config.ConfigStorage;
 import org.jetlinks.core.device.DeviceConfigKey;
 import org.jetlinks.core.utils.Reactors;
 import org.jetlinks.core.utils.RecyclerUtils;
+import org.jetlinks.supports.cluster.SnapshotClusterCache;
 import org.springframework.util.CollectionUtils;
 import reactor.core.publisher.BaseSubscriber;
 import reactor.core.publisher.Mono;
@@ -30,6 +31,7 @@ import javax.management.openmbean.SimpleType;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 @Slf4j
 public class LocalCacheClusterConfigStorage implements ConfigStorage {
@@ -272,8 +274,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
     @Override
     public Mono<Boolean> compareAndSet(String key, Object expected, Map<String, Object> updates) {
-        return clusterCache.compareAndSet(key, expected, updates)
-            .flatMap(changed -> afterCompare(changed, CacheNotify.expires(id, updates.keySet())));
+        return Mono.defer(() -> write(updates, () -> clusterCache.compareAndSet(key, expected, updates), key, expected));
     }
 
     private Mono<Boolean> afterCompare(boolean changed, CacheNotify event) {
@@ -290,7 +291,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         if (CollectionUtils.isEmpty(values)) {
             return Reactors.ALWAYS_TRUE;
         }
-        return Mono.defer(() -> write(values, clusterCache.putAll(values)));
+        return Mono.defer(() -> write(values, () -> clusterCache.putAll(values)));
     }
 
     @Override
@@ -301,10 +302,46 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         if (value == null) {
             return remove(key);
         }
-        return Mono.defer(() -> write(Collections.singletonMap(key, value), clusterCache.put(key, value)));
+        return Mono.defer(() -> write(Collections.singletonMap(key, value), () -> clusterCache.put(key, value)));
     }
 
-    private Mono<Boolean> write(Map<String, Object> values, Mono<Boolean> operation) {
+    private Mono<Boolean> write(Map<String, Object> values, Supplier<Mono<Boolean>> operation) {
+        return write(values, operation, null, null);
+    }
+
+    private Mono<Boolean> write(Map<String, Object> values, Supplier<Mono<Boolean>> operation,
+                                String compareKey, Object expected) {
+        // 通知在写入确认后才发布，不能持有调用方可变的 keySet 视图。
+        CacheNotify changed = CacheNotify.expires(id, new ArrayList<>(values.keySet()));
+        return Mono.defer(() -> writeAndRetain(values, operation, compareKey, expected))
+            .flatMap(retained -> (retained ? manager.doNotify(changed) : notify(changed)).thenReturn(true))
+            .switchIfEmpty(Mono.defer(() -> afterCompare(false, changed)))
+            .doOnError(error -> clearLocalCache(changed))
+            .doOnCancel(() -> clearLocalCache(changed));
+    }
+
+    // 比较冲突时无结果。写入成功时返回是否保留本机副本，普通 HSET 覆盖已有值也算成功。
+    private Mono<Boolean> writeAndRetain(Map<String, Object> values, Supplier<Mono<Boolean>> operation,
+                                         String compareKey, Object expected) {
+        if (values.size() == 1 && clusterCache instanceof SnapshotClusterCache<String, Object> snapshots) {
+            Map.Entry<String, Object> entry = values.entrySet().iterator().next();
+            Cache cache = caches.get(entry.getKey());
+            if (cache != null && entry.getValue() != null
+                && (compareKey == null || compareKey.equals(cache.key)) && cache.beginWrite()) {
+                int version = cache.version;
+                Mono<Optional<Object>> snapshot = compareKey == null
+                    ? snapshots.putAndGetSnapshot(cache.key, entry.getValue()).map(Optional::of).defaultIfEmpty(Optional.empty())
+                    : snapshots.compareAndSetAndGetSnapshot(cache.key, expected, entry.getValue());
+                return snapshot
+                    .map(value -> value.isPresent() && caches.get(cache.key) == cache
+                        && cache.setValue(null, version, value.get(), false))
+                    .doOnNext(ignored -> cache.writing = false);
+            }
+        }
+        if (compareKey != null) {
+            return operation.get().filter(Boolean::booleanValue).map(ignored -> false);
+        }
+
         // 只交接写入前已存在的加载。迟到的确认不能取消失效后新建的任务。
         Map<String, Cache.Loader> active = null;
         for (String key : values.keySet()) {
@@ -317,19 +354,12 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                 active.put(key, loader);
             }
         }
+        Mono<Boolean> result = operation.get().thenReturn(false);
+        if (active == null) {
+            return result;
+        }
         Map<String, Cache.Loader> pending = active;
-        CacheNotify changed = CacheNotify.expires(id, values.keySet());
-        // Redis HSET 更新已有字段也可能返回 false。沿用成功完成即确认的存储契约。
-        return operation
-            .doOnError(error -> clearLocalCache(changed))
-            .doOnCancel(() -> clearLocalCache(changed))
-            .then(Mono.defer(() -> {
-                if (pending != null) {
-                    pending.forEach((key, loader) -> loader.written(values.get(key)));
-                }
-                return notify(changed);
-            }))
-            .thenReturn(true);
+        return result.doOnNext(ignored -> pending.forEach((key, loader) -> loader.written(values.get(key))));
     }
 
     @Override
@@ -466,6 +496,23 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
         volatile Mono<Value> ref;
         volatile Loader loading;
+        private volatile boolean writing;
+
+        private synchronized boolean beginWrite() {
+            if (ref == null) {
+                return false;
+            }
+            if (writing) {
+                // 重叠写无法从确认顺序推断实际落库顺序，两次写都不能保留此条目。
+                caches.remove(key, this);
+                return false;
+            }
+            if (isExpired()) {
+                return false;
+            }
+            writing = true;
+            return true;
+        }
 
         @Override
         public String toString() {
