@@ -18,6 +18,7 @@ import org.jetlinks.core.device.session.DeviceSessionStatistics;
 import org.jetlinks.core.device.session.DeviceSessionManager;
 import org.jetlinks.core.server.session.ChildrenDeviceSession;
 import org.jetlinks.core.server.session.DeviceSession;
+import org.jetlinks.core.server.session.ConditionalDeviceSession;
 import org.jetlinks.core.server.ClientConnection;
 import org.jetlinks.core.server.ConnectionMetrics;
 import org.jetlinks.core.server.ConnectionMetricsInfo;
@@ -151,6 +152,14 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
     }
 
     @Override
+    public Mono<DeviceSession> getLoadedSession(String deviceId) {
+        return Mono.defer(() -> {
+            DeviceSessionRef ref = localSessions.get(deviceId);
+            return ref == null || ref.isDisposed() ? Mono.empty() : Mono.justOrEmpty(ref.loaded);
+        });
+    }
+
+    @Override
     public Mono<DeviceSession> getSession(String deviceId) {
         return getSession(deviceId, true);
     }
@@ -251,8 +260,16 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
     }
 
     protected final Mono<Boolean> syncConnectionInfo(DeviceOperator device, DeviceSession session) {
+        return publishConnection(device, session, -1, "");
+    }
+
+    private Mono<Boolean> publishConnection(DeviceOperator device, DeviceSession session, long onlineTime, String missingAddress) {
+        if (session.isWrapFrom(ConditionalDeviceSession.class)) {
+            return Mono.defer(() -> session.unwrap(ConditionalDeviceSession.class)
+                .publishConnection(getCurrentServerId(), onlineTime)).defaultIfEmpty(false);
+        }
         return device.online(getCurrentServerId(),
-            session.getClientAddress().map(String::valueOf).orElse(""), -1);
+            session.getClientAddress().map(String::valueOf).orElse(missingAddress), onlineTime);
     }
 
     @Override
@@ -521,6 +538,12 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
 
     private Mono<Void> finishClose(DeviceSession session, long now, int attempt, boolean publishEvent) {
         DeviceOperator device = session.getOperator();
+        if (session.isWrapFrom(ConditionalDeviceSession.class)) {
+            return session.unwrap(ConditionalDeviceSession.class).unpublishConnection(getCurrentServerId(), now)
+                .defaultIfEmpty(false)
+                .flatMap(removed -> publishEvent ? fireEvent(DeviceSessionEvent.of(now,
+                    DeviceSessionEvent.Type.unregister, session, !removed)) : Mono.empty());
+        }
         return device.getStateSnapshot()
             .defaultIfEmpty(new DeviceStateSnapshot(DeviceState.unknown, null, 0, 0))
             .flatMap(before -> initSessionConnection(session)
@@ -570,9 +593,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
     private Mono<Boolean> doRegister(DeviceSession session, DeviceSession old) {
         if (session.getOperator() == null) return Reactors.ALWAYS_FALSE;
         return (old != null && old.isAlive() ? Reactors.ALWAYS_TRUE : remoteSessionIsAlive(session.getDeviceId()))
-            .flatMap(alive -> session.getOperator().online(getCurrentServerId(),
-                session.getClientAddress().map(InetSocketAddress::toString).orElse(null),
-                alive ? -1 : session.connectTime())
+            .flatMap(alive -> publishConnection(session.getOperator(), session, alive ? -1 : session.connectTime(), null)
                 .flatMap(accepted -> accepted ? Mono.just(alive) : Mono.empty()));
     }
 
@@ -717,7 +738,9 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 return Mono.empty();
             }
             DeviceSession old = this.loaded;
+            // 条件会话即使端点/类型未变化，也必须核验本次发布代际；isChanged 不能绕过准入。
             Mono<Boolean> registration = old != null && !old.isChanged(session)
+                && !session.isWrapFrom(ConditionalDeviceSession.class)
                 ? Reactors.ALWAYS_TRUE : manager.doRegister(session, old);
             return registration.doOnError(error -> { if (session != old) session.close(); })
                 .flatMap(clusterExists -> Mono.defer(() -> {

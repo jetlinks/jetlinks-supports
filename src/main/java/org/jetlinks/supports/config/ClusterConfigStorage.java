@@ -23,6 +23,11 @@ public class ClusterConfigStorage implements ConfigStorage {
     }
 
     @Override
+    public Mono<Boolean> compareAndSet(Map<String, Object> expected, Map<String, Object> updates, long notBefore, long deadline) {
+        return cache.compareAndSet(expected, updates, notBefore, deadline);
+    }
+
+    @Override
     public boolean supportsAtomicUpdates() {
         return cache.supportsAtomicUpdates();
     }
