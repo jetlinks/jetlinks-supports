@@ -264,8 +264,9 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
     }
 
     private Mono<Boolean> publishConnection(DeviceOperator device, DeviceSession session, long onlineTime, String missingAddress) {
-        if (session.isWrapFrom(ConditionalDeviceSession.class)) {
-            return Mono.defer(() -> session.unwrap(ConditionalDeviceSession.class)
+        // 发布权限必须由当前会话显式声明；子设备的类型透传不能取得父设备的写入权。
+        if (session instanceof ConditionalDeviceSession conditional) {
+            return Mono.defer(() -> conditional
                 .publishConnection(getCurrentServerId(), onlineTime)).defaultIfEmpty(false);
         }
         return device.online(getCurrentServerId(),
@@ -538,8 +539,8 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
 
     private Mono<Void> finishClose(DeviceSession session, long now, int attempt, boolean publishEvent) {
         DeviceOperator device = session.getOperator();
-        if (session.isWrapFrom(ConditionalDeviceSession.class)) {
-            return session.unwrap(ConditionalDeviceSession.class).unpublishConnection(getCurrentServerId(), now)
+        if (session instanceof ConditionalDeviceSession conditional) {
+            return conditional.unpublishConnection(getCurrentServerId(), now)
                 .defaultIfEmpty(false)
                 .flatMap(removed -> publishEvent ? fireEvent(DeviceSessionEvent.of(now,
                     DeviceSessionEvent.Type.unregister, session, !removed)) : Mono.empty());
@@ -740,7 +741,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
             DeviceSession old = this.loaded;
             // 条件会话即使端点/类型未变化，也必须核验本次发布代际；isChanged 不能绕过准入。
             Mono<Boolean> registration = old != null && !old.isChanged(session)
-                && !session.isWrapFrom(ConditionalDeviceSession.class)
+                && !(session instanceof ConditionalDeviceSession)
                 ? Reactors.ALWAYS_TRUE : manager.doRegister(session, old);
             return registration.doOnError(error -> { if (session != old) session.close(); })
                 .flatMap(clusterExists -> Mono.defer(() -> {

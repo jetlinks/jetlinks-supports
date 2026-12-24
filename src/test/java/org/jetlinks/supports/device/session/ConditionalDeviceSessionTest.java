@@ -133,13 +133,62 @@ public class ConditionalDeviceSessionTest {
     }
 
     @Test
-    public void standardKeepOnlineWrapperStillUsesTheConditionalPublisher() {
+    public void explicitKeepOnlineWrapperStillUsesTheConditionalPublisher() {
         try (Fixture f = new Fixture()) {
             Session session = f.session(); session.result = Mono.just(false);
-            DeviceSession wrapped = new KeepOnlineSession(session, Duration.ofMinutes(1));
+            DeviceSession wrapped = new ConditionalKeepOnlineSession(session, Duration.ofMinutes(1));
             assertNull(f.first.compute("device", Mono.just(wrapped), null).block(TIMEOUT));
             assertEquals(1, session.publications.get());
             assertEquals(0, f.registrations.get()); assertNull(f.device.getConnectionServerId().block(TIMEOUT));
+        }
+    }
+
+    @Test
+    public void explicitKeepOnlineWrapperCannotOverwriteOrRemoveANewerGeneration() {
+        try (Fixture f = new Fixture()) {
+            Session old = f.session();
+            DeviceSession wrapped = new ConditionalKeepOnlineSession(old, Duration.ofMinutes(1));
+            assertSame(wrapped, f.first.compute("device", Mono.just(wrapped), null).block(TIMEOUT));
+            assertTrue(f.first.checkAlive("device", true).block(TIMEOUT));
+            assertEquals(2, old.publications.get());
+            Session current = f.session();
+            f.second.compute("device", Mono.just(current), null).block(TIMEOUT);
+            long revision = f.device.getStateSnapshot().block(TIMEOUT).getRevision();
+
+            assertFalse(f.first.checkAlive("device", true).block(TIMEOUT));
+            f.first.remove("device", true).block(TIMEOUT);
+            assertEquals("node-b", f.device.getConnectionServerId().block(TIMEOUT));
+            assertEquals(current.getId(), f.device.getSessionId().block(TIMEOUT));
+            assertEquals(revision, f.device.getStateSnapshot().block(TIMEOUT).getRevision());
+        }
+    }
+
+    @Test
+    public void childRegistrationSynchronizationAndCloseCannotPublishOrRemoveItsParent() {
+        for (boolean keepOnline : new boolean[]{false, true}) {
+            try (Fixture f = new Fixture()) {
+                Session parent = f.session();
+                f.first.compute("device", Mono.just(parent), null).block(TIMEOUT);
+                DeviceOperator childDevice = InMemoryDeviceRegistry.create()
+                    .register(DeviceInfo.builder().id("child").build()).block(TIMEOUT);
+                DeviceSession child = new ChildrenDeviceSession("child", parent, childDevice);
+                if (keepOnline) child = new KeepOnlineSession(child, Duration.ofMinutes(1));
+                int publications = parent.publications.get();
+                long parentRevision = f.device.getStateSnapshot().block(TIMEOUT).getRevision();
+
+                assertSame(child, f.first.compute("child", Mono.just(child), null).block(TIMEOUT));
+                assertEquals("node-a", childDevice.getConnectionServerId().block(TIMEOUT));
+                assertTrue(f.first.checkAlive("child", true).block(TIMEOUT));
+                assertEquals(publications, parent.publications.get());
+
+                f.first.remove("child", true).block(TIMEOUT);
+                assertEquals(Byte.valueOf(DeviceState.offline), childDevice.getState().block(TIMEOUT));
+                assertEquals("node-a", f.device.getConnectionServerId().block(TIMEOUT));
+                assertEquals(parent.getId(), f.device.getSessionId().block(TIMEOUT));
+                assertEquals(parentRevision, f.device.getStateSnapshot().block(TIMEOUT).getRevision());
+                assertTrue(parent.isAlive());
+                assertSame(parent, f.first.getLoadedSession("device").block(TIMEOUT));
+            }
         }
     }
 
@@ -153,6 +202,22 @@ public class ConditionalDeviceSessionTest {
             assertSame(ordinary, f.first.compute("device", Mono.just(ordinary), null).block(TIMEOUT));
             assertEquals("node-a", f.device.getConnectionServerId().block(TIMEOUT));
             assertTrue(f.first.checkAlive("device", true).block(TIMEOUT)); assertEquals(1, f.registrations.get());
+            f.first.remove("device", true).block(TIMEOUT);
+            assertEquals(Byte.valueOf(DeviceState.offline), f.device.getState().block(TIMEOUT));
+        }
+    }
+
+    @Test
+    public void ordinaryKeepOnlineWrapperRetainsItsExistingLifecycle() {
+        try (Fixture f = new Fixture()) {
+            DeviceSession ordinary = new LostDeviceSession("device", f.device, DefaultTransport.TCP);
+            DeviceSession wrapped = new KeepOnlineSession(ordinary, Duration.ofMinutes(1));
+            assertFalse(wrapped instanceof ConditionalDeviceSession);
+            assertSame(wrapped, f.first.compute("device", Mono.just(wrapped), null).block(TIMEOUT));
+            assertTrue(f.first.checkAlive("device", true).block(TIMEOUT));
+            assertEquals("node-a", f.device.getConnectionServerId().block(TIMEOUT));
+            f.first.remove("device", true).block(TIMEOUT);
+            assertEquals(Byte.valueOf(DeviceState.offline), f.device.getState().block(TIMEOUT));
         }
     }
 
