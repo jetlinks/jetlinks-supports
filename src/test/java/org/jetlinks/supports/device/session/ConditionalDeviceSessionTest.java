@@ -133,10 +133,10 @@ public class ConditionalDeviceSessionTest {
     }
 
     @Test
-    public void explicitKeepOnlineWrapperStillUsesTheConditionalPublisher() {
+    public void standardKeepOnlineWrapperStillUsesTheConditionalPublisher() {
         try (Fixture f = new Fixture()) {
             Session session = f.session(); session.result = Mono.just(false);
-            DeviceSession wrapped = new ConditionalKeepOnlineSession(session, Duration.ofMinutes(1));
+            DeviceSession wrapped = new KeepOnlineSession(session, Duration.ofMinutes(1));
             assertNull(f.first.compute("device", Mono.just(wrapped), null).block(TIMEOUT));
             assertEquals(1, session.publications.get());
             assertEquals(0, f.registrations.get()); assertNull(f.device.getConnectionServerId().block(TIMEOUT));
@@ -144,10 +144,10 @@ public class ConditionalDeviceSessionTest {
     }
 
     @Test
-    public void explicitKeepOnlineWrapperCannotOverwriteOrRemoveANewerGeneration() {
+    public void standardKeepOnlineWrapperCannotOverwriteOrRemoveANewerGeneration() {
         try (Fixture f = new Fixture()) {
             Session old = f.session();
-            DeviceSession wrapped = new ConditionalKeepOnlineSession(old, Duration.ofMinutes(1));
+            DeviceSession wrapped = new KeepOnlineSession(old, Duration.ofMinutes(1));
             assertSame(wrapped, f.first.compute("device", Mono.just(wrapped), null).block(TIMEOUT));
             assertTrue(f.first.checkAlive("device", true).block(TIMEOUT));
             assertEquals(2, old.publications.get());
@@ -160,6 +160,60 @@ public class ConditionalDeviceSessionTest {
             assertEquals("node-b", f.device.getConnectionServerId().block(TIMEOUT));
             assertEquals(current.getId(), f.device.getSessionId().block(TIMEOUT));
             assertEquals(revision, f.device.getStateSnapshot().block(TIMEOUT).getRevision());
+        }
+    }
+
+    @Test
+    public void standardWrapperCannotChangeGenerationDuringAnInflightRegistration() {
+        try (Fixture f = new Fixture()) {
+            Session candidate = f.session(), replacement = f.session();
+            KeepOnlineSession wrapper = new KeepOnlineSession(candidate, Duration.ofMinutes(1));
+            Sinks.Empty<Void> captured = Sinks.empty(), release = Sinks.empty();
+            candidate.beforeWrite = () -> { captured.tryEmitEmpty(); return release.asMono(); };
+            StepVerifier.create(f.first.compute("device", Mono.just(wrapper), null))
+                .then(() -> {
+                    captured.asMono().block(TIMEOUT);
+                    assertThrows(IllegalArgumentException.class, () -> wrapper.replaceWith(replacement));
+                    release.tryEmitEmpty();
+                }).expectNext(wrapper).verifyComplete();
+            assertEquals(candidate.getId(), f.device.getSessionId().block(TIMEOUT));
+            assertEquals(0, replacement.publications.get());
+            assertSame(candidate, wrapper.getParent());
+        }
+    }
+
+    @Test
+    public void closeUsesThePublisherCapturedBeforeTheWrapperCloses() {
+        try (Fixture f = new Fixture()) {
+            Session old = f.session();
+            java.util.concurrent.atomic.AtomicReference<Session> delegate = new java.util.concurrent.atomic.AtomicReference<>(old);
+            Session[] replacement = new Session[1];
+            DeviceSession wrapper = new LostDeviceSession(old.getId(), f.device, DefaultTransport.TCP) {
+                @Override public boolean isAlive() { return delegate.get().isAlive(); }
+                @Override public boolean isWrapFrom(Class<?> type) { return type.isInstance(this) || delegate.get().isWrapFrom(type); }
+                @Override public <T> T unwrap(Class<T> type) { return type.isInstance(this) ? type.cast(this) : delegate.get().unwrap(type); }
+                @Override public void close() { if (replacement[0] != null) delegate.set(replacement[0]); }
+            };
+            f.first.compute("device", Mono.just(wrapper), null).block(TIMEOUT);
+            replacement[0] = f.session();
+            f.second.compute("device", Mono.just(replacement[0]), null).block(TIMEOUT);
+            f.first.remove("device", true).block(TIMEOUT);
+            assertEquals("node-b", f.device.getConnectionServerId().block(TIMEOUT));
+            assertEquals(replacement[0].getId(), f.device.getSessionId().block(TIMEOUT));
+        }
+    }
+
+    @Test
+    public void sameDeviceWrongGenerationWrapperCannotFallBackToOrdinaryOnline() {
+        try (Fixture f = new Fixture()) {
+            Session candidate = f.session();
+            KeepOnlineSession invalid = new KeepOnlineSession(candidate, Duration.ofMinutes(1)) {
+                @Override public String getId() { return "different-generation"; }
+            };
+            StepVerifier.create(f.first.compute("device", Mono.just(invalid), null))
+                .expectError(IllegalStateException.class).verify(TIMEOUT);
+            assertEquals(0, candidate.publications.get());
+            assertNull(f.device.getConnectionServerId().block(TIMEOUT));
         }
     }
 

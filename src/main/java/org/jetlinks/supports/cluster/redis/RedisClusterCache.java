@@ -27,7 +27,8 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V> {
     ).getBytes(java.nio.charset.StandardCharsets.UTF_8)).asReadOnlyBuffer();
 
     private static final java.nio.ByteBuffer GUARDED_UPDATE = java.nio.ByteBuffer.wrap((
-        "local deadline=tonumber(ARGV[1]); local earliest=tonumber(ARGV[2]); "
+        // Redis 3.2-6.x must replicate write effects instead of replaying TIME on replicas.
+        "redis.replicate_commands(); local deadline=tonumber(ARGV[1]); local earliest=tonumber(ARGV[2]); "
         + "if deadline>0 or earliest>0 then local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000); if now<earliest or (deadline>0 and now>=deadline) then return 0 end end; "
         + "local n=tonumber(ARGV[3]); local i=4; for c=1,n do local old=redis.call('HGET',KEYS[1],ARGV[i]); "
         + "if (ARGV[i+1]=='0' and old) or (ARGV[i+1]=='1' and old~=ARGV[i+2]) then return 0 end; i=i+3 end; "

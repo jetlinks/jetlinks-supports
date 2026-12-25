@@ -264,8 +264,13 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
     }
 
     private Mono<Boolean> publishConnection(DeviceOperator device, DeviceSession session, long onlineTime, String missingAddress) {
-        // 发布权限必须由当前会话显式声明；子设备的类型透传不能取得父设备的写入权。
-        if (session instanceof ConditionalDeviceSession conditional) {
+        return publishConnection(device, session, onlineTime, missingAddress,
+            ConditionalDeviceSession.unwrap(session));
+    }
+
+    private Mono<Boolean> publishConnection(DeviceOperator device, DeviceSession session, long onlineTime,
+                                            String missingAddress, ConditionalDeviceSession conditional) {
+        if (conditional != null) {
             return Mono.defer(() -> conditional
                 .publishConnection(getCurrentServerId(), onlineTime)).defaultIfEmpty(false);
         }
@@ -528,18 +533,30 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
 
     private Mono<Void> closeSession0(DeviceSession session) {
         long now = System.currentTimeMillis();
+        final ConditionalDeviceSession conditional;
+        try {
+            conditional = ConditionalDeviceSession.unwrap(session);
+        } catch (Throwable error) {
+            CLOSE_WIP.decrementAndGet(this);
+            return Mono.error(error);
+        }
         try { session.close(); } catch (Throwable ignore) { }
         if (session.getOperator() == null) {
             CLOSE_WIP.decrementAndGet(this);
             return Mono.empty();
         }
-        return finishClose(session, now, 0, true)
+        return finishClose(session, now, 0, true, conditional)
             .doFinally(ignored -> CLOSE_WIP.decrementAndGet(this));
     }
 
     private Mono<Void> finishClose(DeviceSession session, long now, int attempt, boolean publishEvent) {
+        return finishClose(session, now, attempt, publishEvent, ConditionalDeviceSession.unwrap(session));
+    }
+
+    private Mono<Void> finishClose(DeviceSession session, long now, int attempt, boolean publishEvent,
+                                   ConditionalDeviceSession conditional) {
         DeviceOperator device = session.getOperator();
-        if (session instanceof ConditionalDeviceSession conditional) {
+        if (conditional != null) {
             return conditional.unpublishConnection(getCurrentServerId(), now)
                 .defaultIfEmpty(false)
                 .flatMap(removed -> publishEvent ? fireEvent(DeviceSessionEvent.of(now,
@@ -561,7 +578,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 .flatMap(accepted -> accepted ? (publishEvent ? fireEvent(DeviceSessionEvent.of(now,
                     DeviceSessionEvent.Type.unregister, session, false)) : Mono.<Void>empty()).thenReturn(true) : Mono.just(false))
                 .switchIfEmpty(Mono.defer(() -> attempt == 0
-                    ? finishClose(session, now, 1, publishEvent).thenReturn(false) : Mono.just(false)))
+                    ? finishClose(session, now, 1, publishEvent, conditional).thenReturn(false) : Mono.just(false)))
                 .then();
         }));
     }
@@ -591,10 +608,10 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         });
     }
 
-    private Mono<Boolean> doRegister(DeviceSession session, DeviceSession old) {
+    private Mono<Boolean> doRegister(DeviceSession session, DeviceSession old, ConditionalDeviceSession conditional) {
         if (session.getOperator() == null) return Reactors.ALWAYS_FALSE;
         return (old != null && old.isAlive() ? Reactors.ALWAYS_TRUE : remoteSessionIsAlive(session.getDeviceId()))
-            .flatMap(alive -> publishConnection(session.getOperator(), session, alive ? -1 : session.connectTime(), null)
+            .flatMap(alive -> publishConnection(session.getOperator(), session, alive ? -1 : session.connectTime(), null, conditional)
                 .flatMap(accepted -> accepted ? Mono.just(alive) : Mono.empty()));
     }
 
@@ -739,10 +756,11 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 return Mono.empty();
             }
             DeviceSession old = this.loaded;
+            ConditionalDeviceSession conditional = ConditionalDeviceSession.unwrap(session);
             // 条件会话即使端点/类型未变化，也必须核验本次发布代际；isChanged 不能绕过准入。
             Mono<Boolean> registration = old != null && !old.isChanged(session)
-                && !(session instanceof ConditionalDeviceSession)
-                ? Reactors.ALWAYS_TRUE : manager.doRegister(session, old);
+                && conditional == null
+                ? Reactors.ALWAYS_TRUE : manager.doRegister(session, old, conditional);
             return registration.doOnError(error -> { if (session != old) session.close(); })
                 .flatMap(clusterExists -> Mono.defer(() -> {
                     if (isDisposed() || manager.localSessions.get(deviceId) != this)
