@@ -303,6 +303,48 @@ public class ConditionalDeviceSessionTest {
         }
     }
 
+    @Test
+    public void rejectedIdentityMustCloseCandidate() {
+        try (Fixture f = new Fixture()) {
+            Session candidate = f.session();
+            KeepOnlineSession invalid = new KeepOnlineSession(candidate, Duration.ofMinutes(1)) {
+                @Override public String getId() { return "different-generation"; }
+            };
+            StepVerifier.create(f.first.compute("device", Mono.just(invalid), null))
+                .expectError(IllegalStateException.class).verify(TIMEOUT);
+            assertFalse("invalid candidate connection should be closed", candidate.isAlive());
+        }
+    }
+    @Test
+    public void synchronousUnpublishFailureMustReleaseCloseCounter() {
+        try (Fixture f = new Fixture()) {
+            Session candidate = new Session(f.device, f.device.getStateSnapshot().block(TIMEOUT).getRevision()) {
+                @Override public Mono<Boolean> unpublishConnection(String serverId,long now) {
+                    throw new IllegalStateException("synchronous-unpublish-failure");
+                }
+            };
+            f.first.compute("device",Mono.just(candidate),null).block(TIMEOUT);
+            StepVerifier.create(Mono.defer(() -> f.first.remove("device",true)))
+                .expectErrorMessage("synchronous-unpublish-failure").verify(TIMEOUT);
+            assertEquals("close counter must be released",0,f.first.getCloseWip());
+        }
+    }
+    @Test
+    public void cleanupFailureMustNotReplaceInitializationFailure() {
+        try (Fixture f = new Fixture()) {
+            Session candidate = new Session(f.device, f.device.getStateSnapshot().block(TIMEOUT).getRevision()) {
+                @Override public Mono<Boolean> unpublishConnection(String serverId,long now) {
+                    return Mono.error(new IllegalStateException("cleanup-failure"));
+                }
+            };
+            f.first.hook = ignored -> Mono.error(new IllegalStateException("initialization-failure"));
+            StepVerifier.create(f.first.compute("device",Mono.just(candidate),null))
+                .expectErrorMatches(error -> "initialization-failure".equals(error.getMessage())
+                    && error.getSuppressed().length == 1
+                    && "cleanup-failure".equals(error.getSuppressed()[0].getMessage())).verify(TIMEOUT);
+        }
+    }
+
     private static class Fixture implements AutoCloseable {
         final DeviceOperator device = InMemoryDeviceRegistry.create().register(DeviceInfo.builder().id("device").build()).block(TIMEOUT);
         final TestManager first = new TestManager("node-a"), second = new TestManager("node-b");

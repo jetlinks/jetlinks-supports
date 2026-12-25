@@ -537,27 +537,30 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
         try {
             conditional = ConditionalDeviceSession.unwrap(session);
         } catch (Throwable error) {
+            closeRejectedSession(session, error);
             CLOSE_WIP.decrementAndGet(this);
             return Mono.error(error);
         }
         try { session.close(); } catch (Throwable ignore) { }
-        if (session.getOperator() == null) {
-            CLOSE_WIP.decrementAndGet(this);
-            return Mono.empty();
-        }
-        return finishClose(session, now, 0, true, conditional)
+        return Mono.defer(() -> session.getOperator() == null ? Mono.empty()
+                : finishClose(session, now, 0, true, conditional))
             .doFinally(ignored -> CLOSE_WIP.decrementAndGet(this));
     }
 
-    private Mono<Void> finishClose(DeviceSession session, long now, int attempt, boolean publishEvent) {
-        return finishClose(session, now, attempt, publishEvent, ConditionalDeviceSession.unwrap(session));
+    private static void closeRejectedSession(DeviceSession session, Throwable failure) {
+        try {
+            session.close();
+        } catch (Throwable closeError) {
+            reactor.core.Exceptions.throwIfFatal(closeError);
+            if (closeError != failure) failure.addSuppressed(closeError);
+        }
     }
 
     private Mono<Void> finishClose(DeviceSession session, long now, int attempt, boolean publishEvent,
                                    ConditionalDeviceSession conditional) {
         DeviceOperator device = session.getOperator();
         if (conditional != null) {
-            return conditional.unpublishConnection(getCurrentServerId(), now)
+            return Mono.defer(() -> conditional.unpublishConnection(getCurrentServerId(), now))
                 .defaultIfEmpty(false)
                 .flatMap(removed -> publishEvent ? fireEvent(DeviceSessionEvent.of(now,
                     DeviceSessionEvent.Type.unregister, session, !removed)) : Mono.empty());
@@ -756,21 +759,27 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 return Mono.empty();
             }
             DeviceSession old = this.loaded;
-            ConditionalDeviceSession conditional = ConditionalDeviceSession.unwrap(session);
+            final ConditionalDeviceSession conditional;
+            try {
+                conditional = ConditionalDeviceSession.unwrap(session);
+            } catch (Throwable error) {
+                if (session != old) closeRejectedSession(session, error);
+                return Mono.error(error);
+            }
             // 条件会话即使端点/类型未变化，也必须核验本次发布代际；isChanged 不能绕过准入。
             Mono<Boolean> registration = old != null && !old.isChanged(session)
                 && conditional == null
                 ? Reactors.ALWAYS_TRUE : manager.doRegister(session, old, conditional);
-            return registration.doOnError(error -> { if (session != old) session.close(); })
+            return registration.doOnError(error -> { if (session != old) closeRejectedSession(session, error); })
                 .flatMap(clusterExists -> Mono.defer(() -> {
                     if (isDisposed() || manager.localSessions.get(deviceId) != this)
-                        return Mono.error(new java.util.ConcurrentModificationException("session ref changed before initialization"));
+                        return Mono.error(() -> new java.util.ConcurrentModificationException("session ref changed before initialization"));
                     return manager.handleSessionCompute(old, session);
                 })
-                    .switchIfEmpty(Mono.error(new IllegalStateException("session registration hook declined")))
+                    .switchIfEmpty(Mono.error(() -> new IllegalStateException("session registration hook declined")))
                     .flatMap(next -> {
                         if (isDisposed() || manager.localSessions.get(deviceId) != this)
-                            return Mono.error(new java.util.ConcurrentModificationException("session ref changed before publication"));
+                            return Mono.error(() -> new java.util.ConcurrentModificationException("session ref changed before publication"));
                         LOADED.set(this, next);
                         handleParent(next, (s, parent) -> parent.children().add(s.getDeviceId()));
                         if (next.isWrapFrom(ChildrenDeviceSession.class))
@@ -783,14 +792,19 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                                 try { old.close(); } catch (Throwable error) { log.warn("close replaced session [{}] error", deviceId, error); }
                             }
                         });
-                    }).onErrorResume(error -> cleanupRejected(old, session).then(Mono.error(error))))
+                    }).onErrorResume(error -> Mono.defer(() -> cleanupRejected(old, session, conditional))
+                        .onErrorResume(cleanupError -> {
+                            if (cleanupError != error) error.addSuppressed(cleanupError);
+                            return Mono.empty();
+                        })
+                        .then(Mono.error(error))))
                 .switchIfEmpty(Mono.defer(() -> {
                     if (session != old) session.close();
                     return Mono.justOrEmpty(old);
                 }));
         }
 
-        private Mono<Void> cleanupRejected(DeviceSession old, DeviceSession candidate) {
+        private Mono<Void> cleanupRejected(DeviceSession old, DeviceSession candidate, ConditionalDeviceSession conditional) {
             if (candidate != old) candidate.close();
             boolean retained = !isDisposed() && manager.localSessions.get(deviceId) == this;
             if (retained && old != null && old.isAlive()) {
@@ -803,7 +817,7 @@ public abstract class AbstractDeviceSessionManager implements DeviceSessionManag
                 manager.localSessions.remove(deviceId, this);
             }
             return candidate.getOperator() == null ? Mono.empty()
-                : manager.finishClose(candidate, System.currentTimeMillis(), 0, false);
+                : manager.finishClose(candidate, System.currentTimeMillis(), 0, false, conditional);
         }
 
         protected Mono<Long> close(Predicate<DeviceSession> test) {
