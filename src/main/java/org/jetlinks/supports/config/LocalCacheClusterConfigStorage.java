@@ -262,6 +262,19 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     }
 
     @Override
+    public Mono<Boolean> compareAndSet(Map<String, Object> expected, Map<String, Object> updates, long notBefore, long deadline) {
+        return Mono.defer(() -> {
+            var keys = new java.util.HashSet<>(expected.keySet());
+            keys.addAll(updates.keySet());
+            CacheNotify event = CacheNotify.expires(id, new ArrayList<>(keys));
+            return clusterCache.compareAndSet(expected, updates, notBefore, deadline)
+                .flatMap(changed -> afterCompare(changed, event))
+                .doOnError(error -> clearLocalCache(event))
+                .doOnCancel(() -> clearLocalCache(event));
+        });
+    }
+
+    @Override
     public boolean supportsAtomicUpdates() {
         return clusterCache.supportsAtomicUpdates();
     }

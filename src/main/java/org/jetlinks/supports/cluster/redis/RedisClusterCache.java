@@ -26,6 +26,40 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V> {
             + "if not keep[field] then redis.call('HDEL',KEYS[1],field) end end; return 1"
     ).getBytes(java.nio.charset.StandardCharsets.UTF_8)).asReadOnlyBuffer();
 
+    private static final java.nio.ByteBuffer GUARDED_UPDATE = java.nio.ByteBuffer.wrap((
+        // Redis 3.2-6.x must replicate write effects instead of replaying TIME on replicas.
+        "redis.replicate_commands(); local deadline=tonumber(ARGV[1]); local earliest=tonumber(ARGV[2]); "
+        + "if deadline>0 or earliest>0 then local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000); if now<earliest or (deadline>0 and now>=deadline) then return 0 end end; "
+        + "local n=tonumber(ARGV[3]); local i=4; for c=1,n do local old=redis.call('HGET',KEYS[1],ARGV[i]); "
+        + "if (ARGV[i+1]=='0' and old) or (ARGV[i+1]=='1' and old~=ARGV[i+2]) then return 0 end; i=i+3 end; "
+        + "for j=i,#ARGV,3 do if ARGV[j+1]=='0' then redis.call('HDEL',KEYS[1],ARGV[j]) else redis.call('HSET',KEYS[1],ARGV[j],ARGV[j+2]) end end; return 1"
+    ).getBytes(java.nio.charset.StandardCharsets.UTF_8)).asReadOnlyBuffer();
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public Mono<Boolean> compareAndSet(Map<? extends K, ? extends V> expected, Map<? extends K, ? extends V> updates, long notBefore, long deadline) {
+        return Mono.defer(() -> {
+            if (expected.isEmpty()) throw new IllegalArgumentException("guard conditions are missing");
+            var context = redis.getSerializationContext();
+            var field = (org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair<Object>) context.getHashKeySerializationPair();
+            var value = context.<V>getHashValueSerializationPair();
+            List<java.nio.ByteBuffer> args = new ArrayList<>();
+            args.add(context.getKeySerializationPair().write(redisKey));
+            args.add(java.nio.ByteBuffer.wrap(Long.toString(deadline).getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+            args.add(java.nio.ByteBuffer.wrap(Long.toString(notBefore).getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+            args.add(java.nio.ByteBuffer.wrap(Integer.toString(expected.size()).getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+            java.util.function.BiConsumer<K,V> add = (key, val) -> {
+                args.add(field.write(key));
+                args.add(java.nio.ByteBuffer.wrap(new byte[]{val == null ? (byte)'0' : (byte)'1'}));
+                args.add(val == null ? java.nio.ByteBuffer.allocate(0) : value.write(val));
+            };
+            expected.forEach(add); updates.forEach(add);
+            return redis.execute(connection -> connection.scriptingCommands().<Long>eval(
+                GUARDED_UPDATE.duplicate(), org.springframework.data.redis.connection.ReturnType.INTEGER,
+                1, args.toArray(new java.nio.ByteBuffer[0]))).next().map(result -> result == 1L);
+        });
+    }
+
     private final ReactiveHashOperations<Object, K, V> hash;
 
     private final ReactiveRedisOperations<Object, Object> redis;
