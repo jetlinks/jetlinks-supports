@@ -33,6 +33,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 
 @Slf4j
 public class LocalCacheClusterConfigStorage implements ConfigStorage {
@@ -168,21 +169,21 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
     public Mono<Boolean> compareAndSetWithRevision(String key, Object expected, Object value,
                                                    int partition, int capacity) {
+        return compareAndSetWithRevision(key, expected, Map.of(key, value), ignored -> partition, capacity);
+    }
+
+    public Mono<Boolean> compareAndSetWithRevision(String key, Object expected, Map<String, Object> updates,
+                                                   ToIntFunction<String> partition, int capacity) {
         if (!(clusterCache instanceof RevisionedClusterCache<String, Object> revisions)) {
-            return compareAndSet(key, expected, Collections.singletonMap(key, value));
+            return compareAndSet(key, expected, updates);
         }
         return Mono.defer(() -> {
-            CacheNotify event = CacheNotify.expires(id, Collections.singleton(key));
-            return revisions.compareAndSetWithRevision(key, expected, value, partition, capacity)
+            CacheNotify event = CacheNotify.expires(id, List.copyOf(updates.keySet()));
+            return revisions.compareAndSetWithRevision(key, expected, updates, partition, capacity)
                 .flatMap(changed -> afterCompare(changed, event))
                 .doOnError(error -> clearLocalCache(event))
                 .doOnCancel(() -> clearLocalCache(event));
         });
-    }
-
-    /** 直接批量读取共享值，用于核对本地副本。不会填充本地缓存或延长其空闲期限。 */
-    public Mono<Values> getSharedConfigs(Collection<String> keys) {
-        return new ClusterConfigStorage(clusterCache).getConfigs(keys);
     }
 
     /** 仅丢弃本机匹配的条目，不向其他节点重复广播。 */

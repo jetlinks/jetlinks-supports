@@ -70,25 +70,6 @@ public class LocalCacheClusterConfigStorageTest {
     }
 
     @Test
-    public void sharedReadBypassesLocalHitsAndDoesNotFillTheCache() {
-        Map<String, Object> backend = new HashMap<>();
-        backend.put("id", "old");
-        var storage = createStorage(createClusterCache(backend));
-        storage.getConfigs(List.of("id", "missing")).block();
-
-        backend.put("id", "new");
-        backend.put("missing", "created");
-        backend.put("cold", "first");
-        backend.put("empty", null);
-        var shared = storage.getSharedConfigs(List.of("id", "missing", "cold", "empty"));
-        assertEquals(Map.of("id", "new", "missing", "created", "cold", "first"), shared.block().getAllValues());
-
-        backend.put("cold", "second");
-        assertEquals(Map.of("id", "old", "cold", "second"),
-                     storage.getConfigs(List.of("id", "missing", "cold")).block().getAllValues());
-    }
-
-    @Test
     public void invalidateLocalDropsOnlyMatchingEntriesWithoutBroadcast() {
         Map<String, Object> backend = new HashMap<>(Map.of("a1", "old", "b", "keep"));
         var manager = mock(EventBusStorageManager.class);
@@ -538,6 +519,19 @@ public class LocalCacheClusterConfigStorageTest {
         assertTrue(storage.setConfig("key", "stored").block());
         assertEquals("stored", storage.getConfig("key").block().get());
         verify(remote, times(2)).get("key");
+    }
+
+    @Test
+    public void unrevisionedStorageKeepsTheOriginalConditionalWrite() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        EventBusStorageManager manager = mock(EventBusStorageManager.class);
+        when(manager.doNotify(any())).thenReturn(Mono.empty());
+        var storage = new LocalCacheClusterConfigStorage("test", manager, remote, -1, null);
+        Map<String, Object> values = Map.of("k", "new", "other", "value");
+        when(remote.compareAndSet("k", "old", values)).thenReturn(Mono.just(true));
+        assertFalse(storage.supportsRevisions());
+        assertTrue(storage.compareAndSetWithRevision("k", "old", values, key -> 0, 2).block());
+        verify(manager).doNotify(any());
     }
 
     @Test

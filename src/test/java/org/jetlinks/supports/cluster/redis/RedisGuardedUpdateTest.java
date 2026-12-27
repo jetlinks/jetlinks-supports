@@ -131,6 +131,20 @@ public class RedisGuardedUpdateTest {
                     // size 沿用 HLEN 统计实际字段，额外包含代次、分区序号和两个变化槽。
                     assertEquals(expected.size() + fields.size(), second.size().block(TIMEOUT).intValue());
 
+                    var pair = Map.<String, Object>of("甲", "关闭", "时间", 12);
+                    var pairFields = List.of("0", "0/1", "1", "1/1");
+                    assertFalse(first.compareAndSetWithRevision("甲", "过期", pair,
+                        id -> id.equals("甲") ? 0 : 1, 2).block(TIMEOUT));
+                    assertEquals(Map.of("0", "4", "0/1", "丙"), second.readRevisions(pairFields).block(TIMEOUT));
+                    assertEquals("更新", second.get("甲").block(TIMEOUT));
+                    assertNull(second.get("时间").block(TIMEOUT));
+                    assertTrue(first.compareAndSetWithRevision("甲", "更新", pair,
+                        id -> id.equals("甲") ? 0 : 1, 2).block(TIMEOUT));
+                    assertEquals(Map.of("0", "5", "0/1", "甲", "1", "1", "1/1", "时间"),
+                                 second.readRevisions(pairFields).block(TIMEOUT));
+                    assertEquals("关闭", second.get("甲").block(TIMEOUT));
+                    assertEquals(12, second.get("时间").block(TIMEOUT));
+
                     first.clear().block(TIMEOUT);
                     var reset = second.readRevisions(fields).block(TIMEOUT);
                     assertEquals(Set.of("epoch"), reset.keySet());

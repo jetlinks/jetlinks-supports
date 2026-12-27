@@ -15,6 +15,7 @@ import reactor.core.publisher.Mono;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
 
 public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V>, RevisionedClusterCache<K, V> {
@@ -42,9 +43,10 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V>, Revi
     // 只操作 KEYS[1]，在集群中也与业务键同槽。HMSET 兼容不支持多字段 HSET 的 Redis。
     private static final RedisScript<Long> RECORD_CHANGE = RedisScript.of(
         CHECK_VALUE
-            + "local seq=redis.call('HINCRBY',KEYS[1],ARGV[5],1); "
-            + "local slot=ARGV[5]..'/'..(seq%tonumber(ARGV[6])); "
-            + "redis.call('HMSET',KEYS[1],ARGV[1],ARGV[4],slot,ARGV[1]); return 1", Long.class);
+            + "local capacity=tonumber(ARGV[4]); for i=5,#ARGV,3 do "
+            + "local part=ARGV[i+2]; local seq=redis.call('HINCRBY',KEYS[1],part,1); "
+            + "local slot=part..'/'..(seq%capacity); "
+            + "redis.call('HMSET',KEYS[1],ARGV[i],ARGV[i+1],slot,ARGV[i]); end; return 1", Long.class);
 
     // 独立二进制前缀。普通配置沿用原编解码器，槽值直接复用已序列化的业务字段。
     private static final String REVISION_PREFIX = "\000jl:rev:";
@@ -70,19 +72,32 @@ public class RedisClusterCache<K, V> implements SnapshotClusterCache<K, V>, Revi
     }
 
     @Override
-    public Mono<Boolean> compareAndSetWithRevision(K key, V expected, V value, int partition, int capacity) {
+    public Mono<Boolean> compareAndSetWithRevision(K key, V expected, Map<K, V> updates,
+                                                   ToIntFunction<K> partition, int capacity) {
         return Mono.defer(() -> {
-            if (!(key instanceof String) || value == null || partition < 0 || capacity <= 0) {
+            if (capacity <= 0 || !updates.containsKey(key)) {
                 return Mono.error(new IllegalArgumentException("Invalid revision update"));
             }
             var ctx = redis.getSerializationContext();
             var codec = ctx.<V>getHashValueSerializationPair();
-            ByteBuffer field = ctx.<K>getHashKeySerializationPair().write(key);
-            if (!businessField(field)) return Mono.error(new IllegalArgumentException("Reserved field"));
-            return execute(RECORD_CHANGE, List.of(field, utf8(expected == null ? "0" : "1"),
-                expected == null ? ByteBuffer.allocate(0) : codec.write(expected), codec.write(value),
-                utf8(REVISION_PREFIX + partition), utf8(Integer.toString(capacity))))
-                .single().map(result -> result == 1L);
+            var fields = ctx.<K>getHashKeySerializationPair();
+            List<ByteBuffer> args = new ArrayList<>(4 + 3 * updates.size());
+            args.add(fields.write(key));
+            args.add(utf8(expected == null ? "0" : "1"));
+            args.add(expected == null ? ByteBuffer.allocate(0) : codec.write(expected));
+            args.add(utf8(Integer.toString(capacity)));
+            updates.forEach((id, value) -> {
+                int part = partition.applyAsInt(id);
+                if (!(id instanceof String) || value == null || part < 0) {
+                    throw new IllegalArgumentException("Invalid revision update");
+                }
+                ByteBuffer field = fields.write(id);
+                if (!businessField(field)) throw new IllegalArgumentException("Reserved field");
+                args.add(field);
+                args.add(codec.write(value));
+                args.add(utf8(REVISION_PREFIX + part));
+            });
+            return execute(RECORD_CHANGE, args).single().map(result -> result == 1L);
         });
     }
 
