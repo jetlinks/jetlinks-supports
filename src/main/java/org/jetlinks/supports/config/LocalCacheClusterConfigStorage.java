@@ -157,6 +157,21 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         return Mono.deferContextual(ctx -> getOrCreateCache(key).reload(loader, ctx));
     }
 
+    /** 直接批量读取共享值，用于核对本地副本。不会填充本地缓存或延长其空闲期限。 */
+    public Mono<Values> getSharedConfigs(Collection<String> keys) {
+        return new ClusterConfigStorage(clusterCache).getConfigs(keys);
+    }
+
+    /** 仅丢弃本机匹配的条目，不向其他节点重复广播。 */
+    public void invalidateLocal(java.util.function.Predicate<String> keys) {
+        caches.keySet().removeIf(keys);
+    }
+
+    /** 已知变化键时直接移除，不遍历无关条目。 */
+    public void invalidateLocal(Collection<String> keys) {
+        keys.forEach(caches::remove);
+    }
+
     @Override
     public Mono<Values> getConfigs(Collection<String> keys) {
         Mono<Values> cachedValues = getCachedValues(keys);
@@ -411,7 +426,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
             caches.clear();
         } else {
             // 旧读者由原加载任务完成。通知之后的读者必须使用新条目。
-            notify.getKeys().forEach(caches::remove);
+            invalidateLocal(notify.getKeys());
         }
         if (notify.isClear()) {
             if (doOnClear != null) {

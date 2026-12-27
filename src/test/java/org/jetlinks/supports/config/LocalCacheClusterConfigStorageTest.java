@@ -70,6 +70,45 @@ public class LocalCacheClusterConfigStorageTest {
     }
 
     @Test
+    public void sharedReadBypassesLocalHitsAndDoesNotFillTheCache() {
+        Map<String, Object> backend = new HashMap<>();
+        backend.put("id", "old");
+        var storage = createStorage(createClusterCache(backend));
+        storage.getConfigs(List.of("id", "missing")).block();
+
+        backend.put("id", "new");
+        backend.put("missing", "created");
+        backend.put("cold", "first");
+        backend.put("empty", null);
+        var shared = storage.getSharedConfigs(List.of("id", "missing", "cold", "empty"));
+        assertEquals(Map.of("id", "new", "missing", "created", "cold", "first"), shared.block().getAllValues());
+
+        backend.put("cold", "second");
+        assertEquals(Map.of("id", "old", "cold", "second"),
+                     storage.getConfigs(List.of("id", "missing", "cold")).block().getAllValues());
+    }
+
+    @Test
+    public void invalidateLocalDropsOnlyMatchingEntriesWithoutBroadcast() {
+        Map<String, Object> backend = new HashMap<>(Map.of("a1", "old", "b", "keep"));
+        var manager = mock(EventBusStorageManager.class);
+        var storage = new LocalCacheClusterConfigStorage("test", manager, createClusterCache(backend), -1, null);
+        var keys = List.of("a1", "a2", "b");
+        storage.getConfigs(keys).block();
+
+        backend.putAll(Map.of("a1", "new", "a2", "created", "b", "remote"));
+        storage.invalidateLocal(key -> key.startsWith("a"));
+        assertEquals(Map.of("a1", "new", "a2", "created", "b", "keep"),
+                     storage.getConfigs(keys).block().getAllValues());
+
+        backend.remove("a1");
+        storage.invalidateLocal(List.of("b"));
+        assertEquals(Map.of("a1", "new", "a2", "created", "b", "remote"),
+                     storage.getConfigs(keys).block().getAllValues());
+        verify(manager, never()).doNotify(any());
+    }
+
+    @Test
     public void testDuplicateKeysOnCachedRead() {
         Map<String, Object> backend = Collections.singletonMap("id", "device-1");
         ClusterCache<String, Object> clusterCache = createClusterCache(backend);

@@ -1,5 +1,11 @@
 # LocalCacheClusterConfigStorage 稳态读取优化
 
+## 共享值核对和本地失效
+
+`LocalCacheClusterConfigStorage.getSharedConfigs` 复用 `ClusterConfigStorage` 批读并跳过本地缓存，不回填、不续期。`invalidateLocal(Collection)` 用于已知键，直接删除本地副本。`invalidateLocal(Predicate)` 用于无法取得完整变化键时的本机清理，需要遍历本地键，不重复广播。
+
+`LocalCacheClusterConfigStorageTest` 覆盖本地值过期、共享查空、选择性失效和无额外广播。配置存储、事件通知及 Redis 回归均通过，详见 [#71](https://github.com/jetlinks/jetlinks-supports/pull/71)。
+
 ## 空结果与业务加载
 
 `LocalCacheClusterConfigStorage` 将空结果的来源保存在缓存条目中。普通读取或批量读取发现二级存储无值，后续带业务加载器的读取仍可补查一次。业务加载器确认空结果后，同一条目的后续读取直接复用。调试和追踪代理对 `Mono` 的包装不影响这个判断。没有改变存储格式、过期和失效通知协议。
