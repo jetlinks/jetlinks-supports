@@ -1,5 +1,11 @@
 # LocalCacheClusterConfigStorage 稳态读取优化
 
+## 空结果与业务加载
+
+`LocalCacheClusterConfigStorage` 将空结果的来源保存在缓存条目中。普通读取或批量读取发现二级存储无值，后续带业务加载器的读取仍可补查一次。业务加载器确认空结果后，同一条目的后续读取直接复用。调试和追踪代理对 `Mono` 的包装不影响这个判断。没有改变存储格式、过期和失效通知协议。
+
+`LocalCacheClusterConfigStorageTest` 覆盖返回值包装、批量查空后补查、并发共享与异常恢复。配置缓存、事件通知及 Redis 回归通过，使用 ReactorDebugAgent 的独立复现也确认包装后可正常加载。
+
 ## 已命中单键写入后的本机复用
 
 `cluster/SnapshotClusterCache` 是 Supports 内的可选能力。Redis 实现用已有的 hash 编解码器从同一次 HSET 的字节生成独立副本，覆盖已有字段的 false 返回值也是写入确认。解码失败仍发失效通知，下次读取回源。其他存储无需实现此能力。

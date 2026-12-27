@@ -39,9 +39,6 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
     public static final Value NULL = Value.simple(null);
 
-    // 与业务加载器确认的空值区分。普通读取可以复用，指定了加载器的读取还需补查业务来源。
-    private static final Mono<Value> STORAGE_MISS = Mono.<Value>empty().hide();
-
     private static final Values EMPTY_VALUES = Values.of(Collections.emptyMap());
 
     private static final Mono<Values> EMPTY_VALUES_MONO = Mono.just(EMPTY_VALUES);
@@ -152,8 +149,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     public Mono<Value> getConfig(String key, Mono<Object> loader) {
         Cache cache = caches.get(key);
         if (cache != null) {
-            Mono<Value> hit = cache.getRef();
-            if (hit != null && (hit != STORAGE_MISS || loader == null)) {
+            Mono<Value> hit = loader == null ? cache.getRef() : cache.getLoadedRef();
+            if (hit != null) {
                 return hit;
             }
         }
@@ -507,6 +504,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         volatile int version;
         volatile Value cached;
 
+        // 调试和追踪代理可能包装 getRef() 的结果。只有存储查空时才需要再调用业务加载器。
+        private boolean storageMiss;
         volatile Mono<Value> ref;
         volatile Loader loading;
         private volatile boolean writing;
@@ -539,6 +538,11 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
         boolean isExpired() {
             return expires > 0 && System.currentTimeMillis() - t > expires;
+        }
+
+        // 带业务加载器时必须同时观察值与空结果来源，避免并发写入时混用两个版本。
+        private synchronized Mono<Value> getLoadedRef() {
+            return storageMiss ? null : getRef();
         }
 
         Mono<Value> getRef() {
@@ -588,8 +592,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                 previous = loading;
                 updateTime();
                 cached = next;
-                ref = next != NULL ? Mono.just(next)
-                    : source != null && source.hasLoader ? Mono.empty() : STORAGE_MISS;
+                storageMiss = next == NULL && (source == null || !source.hasLoader);
+                ref = next == NULL ? Mono.empty() : Mono.just(next);
                 version++;
                 if (previous != null) {
                     loading = null;
@@ -616,7 +620,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                         : loading.waiting;
                 }
                 Mono<Value> hit = getRef();
-                loadOnly = hit == STORAGE_MISS && fallback != null;
+                loadOnly = hit != null && storageMiss && fallback != null;
                 if (hit != null && !loadOnly) {
                     return hit;
                 }

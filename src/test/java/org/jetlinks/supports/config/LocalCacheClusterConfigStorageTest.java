@@ -314,6 +314,26 @@ public class LocalCacheClusterConfigStorageTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void wrappedStorageMissStillLoadsBusinessValue() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        when(remote.get(anyCollection())).thenReturn(Flux.empty());
+        var entries = new ConcurrentHashMap<String, LocalCacheClusterConfigStorage.Cache>();
+        var storage = new LocalCacheClusterConfigStorage("test", null, remote, -1, null, entries);
+        // 模拟 Reactor 调试代理在返回边界对发布器的包装。
+        entries.put("key", storage.new Cache("key") {
+            @Override Mono<Value> getRef() {
+                var ref = super.getRef();
+                return ref == null ? null : ref.hide();
+            }
+        });
+        storage.getConfigs("key", "other").block(Duration.ofSeconds(2));
+        assertEquals("value", storage.getConfig("key", Mono.just("value")).block(Duration.ofSeconds(2)).get());
+        assertEquals("value", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+        verify(remote, never()).get("key");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void plainMissStillAllowsOneSharedBusinessLoad() {
         ClusterCache<String, Object> remote = mock(ClusterCache.class);
         LocalCacheClusterConfigStorage storage = createStorage(remote);
