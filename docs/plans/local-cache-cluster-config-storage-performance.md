@@ -1,5 +1,15 @@
 # LocalCacheClusterConfigStorage 稳态读取优化
 
+## 原子更新与变化键
+
+`RedisClusterCache` 复用 Spring Data 的脚本执行器。脚本已加载时执行 EVALSHA，缺失时由执行器回退 EVAL。主键由模板编码，字段和比较值沿用 hashKey、hashValue 编码器。多键条件更新的时间窗口、比较失败行为及快照字节保持不变。
+
+支持 `RevisionedClusterCache` 的存储可在业务键 CAS 成功后分配分区序号，原子写入业务值和环形槽中的变化键。Redis 只访问一个哈希，使用 HINCRBY 和兼容旧版本的 HMSET。槽直接复用已编码的字段。调用方应固定同一存储的分区算法和容量，并只对字符串键、非空值启用这项能力。普通读取和更新不产生修订。
+
+内部字段保留二进制前缀 `\0jl:rev:`。键、值和条目枚举在解码前跳过内部字段，`size()` 保留 HLEN 的物理字段统计。旧普通字段不改写。读取 epoch 时按需创建存储代次，清空哈希后代次随之重建。游标和槽必须在同一个批读快照内核对。只在业务键比较成功时广播业务键，内部字段不进入失效事件。
+
+`RedisGuardedUpdateTest` 在 Redis 5、6、7 和 Redis 7 三主节点集群验证同槽写入、竞争、历史回绕、旧键兼容、JDK 与 JSON 序列化。详见 [#71](https://github.com/jetlinks/jetlinks-supports/pull/71)。
+
 ## 共享值核对和本地失效
 
 `LocalCacheClusterConfigStorage.getSharedConfigs` 复用 `ClusterConfigStorage` 批读并跳过本地缓存，不回填、不续期。`invalidateLocal(Collection)` 用于已知键，直接删除本地副本。`invalidateLocal(Predicate)` 用于无法取得完整变化键时的本机清理，需要遍历本地键，不重复广播。

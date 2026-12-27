@@ -13,6 +13,7 @@ import org.jetlinks.core.device.DeviceConfigKey;
 import org.jetlinks.core.utils.Reactors;
 import org.jetlinks.core.utils.RecyclerUtils;
 import org.jetlinks.supports.cluster.SnapshotClusterCache;
+import org.jetlinks.supports.cluster.RevisionedClusterCache;
 import org.springframework.util.CollectionUtils;
 import reactor.core.publisher.BaseSubscriber;
 import reactor.core.publisher.Mono;
@@ -155,6 +156,28 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
             }
         }
         return Mono.deferContextual(ctx -> getOrCreateCache(key).reload(loader, ctx));
+    }
+
+    public boolean supportsRevisions() {
+        return clusterCache instanceof RevisionedClusterCache && clusterCache.supportsAtomicUpdates();
+    }
+
+    public Mono<Map<String, String>> readRevisions(Collection<String> fields) {
+        return ((RevisionedClusterCache<String, Object>) clusterCache).readRevisions(fields);
+    }
+
+    public Mono<Boolean> compareAndSetWithRevision(String key, Object expected, Object value,
+                                                   int partition, int capacity) {
+        if (!(clusterCache instanceof RevisionedClusterCache<String, Object> revisions)) {
+            return compareAndSet(key, expected, Collections.singletonMap(key, value));
+        }
+        return Mono.defer(() -> {
+            CacheNotify event = CacheNotify.expires(id, Collections.singleton(key));
+            return revisions.compareAndSetWithRevision(key, expected, value, partition, capacity)
+                .flatMap(changed -> afterCompare(changed, event))
+                .doOnError(error -> clearLocalCache(event))
+                .doOnCancel(() -> clearLocalCache(event));
+        });
     }
 
     /** 直接批量读取共享值，用于核对本地副本。不会填充本地缓存或延长其空闲期限。 */

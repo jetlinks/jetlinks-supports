@@ -5,6 +5,7 @@ import org.springframework.data.redis.connection.RedisClusterConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
 import org.springframework.data.redis.serializer.RedisSerializationContext;
+import org.springframework.data.redis.serializer.RedisSerializer;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -12,6 +13,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.Assert.*;
@@ -80,6 +82,59 @@ public class RedisGuardedUpdateTest {
                     assertTrue("a".equals(winner) || "b".equals(winner));
                     assertFalse(second.compareAndSet(Map.of("generation", "old"), Map.of("generation", "stale"), 0, 0).block(TIMEOUT));
                     assertEquals(winner, first.get("generation").block(TIMEOUT));
+                } finally { first.clear().block(TIMEOUT); }
+            }
+        } finally { factory.destroy(); }
+    }
+
+    @Test
+    public void revisionFollowsOnlySuccessfulWritesAndStaysOutsideUserData() {
+        assumeTrue(Boolean.getBoolean("guarded.redis.integration"));
+        var factory = connection();
+        try {
+            var json = RedisSerializationContext.<Object, Object>newSerializationContext(RedisSerializer.string())
+                .value(RedisSerializer.json()).hashValue(RedisSerializer.json()).build();
+            for (var codec : List.of(RedisSerializationContext.java(), json)) {
+                String key = "guarded-revision:{" + UUID.randomUUID() + "}:温度";
+                var first = new RedisClusterCache<String, Object>(key, new ReactiveRedisTemplate<>(factory, codec));
+                var second = new RedisClusterCache<String, Object>(key, new ReactiveRedisTemplate<>(factory, codec));
+                try {
+                    first.putAll(Map.of("@revisions", "legacy", "@revisions/0", "legacy-part")).block(TIMEOUT);
+                    var fields = List.of("epoch", "0", "0/1", "0/0");
+                    String epoch = first.readRevisions(fields).block(TIMEOUT).get("epoch");
+                    assertNotNull(epoch);
+                    assertEquals(Map.of("epoch", epoch), second.readRevisions(fields).block(TIMEOUT));
+
+                    var writes = Flux.merge(first.compareAndSetWithRevision("甲", null, "一", 0, 2),
+                                            second.compareAndSetWithRevision("乙", null, "二", 0, 2));
+                    assertEquals(List.of(true, true), writes.collectList().block(TIMEOUT));
+                    var changes = second.readRevisions(fields).block(TIMEOUT);
+                    assertEquals("2", changes.get("0"));
+                    assertEquals(Set.of("甲", "乙"), Set.of(changes.get("0/1"), changes.get("0/0")));
+
+                    var race = Flux.merge(first.compareAndSetWithRevision("丙", null, "A", 0, 2),
+                                          second.compareAndSetWithRevision("丙", null, "B", 0, 2));
+                    assertEquals(List.of(false, true), race.sort().collectList().block(TIMEOUT));
+                    assertEquals(Map.of("epoch", epoch, "0", "3", "0/1", "丙", "0/0", changes.get("0/0")),
+                                 first.readRevisions(fields).block(TIMEOUT));
+                    Object winner = second.get("丙").block(TIMEOUT);
+                    assertTrue(Set.of("A", "B").contains(winner));
+                    assertTrue(first.compareAndSetWithRevision("甲", "一", "更新", 0, 2).block(TIMEOUT));
+                    assertEquals(Map.of("epoch", epoch, "0", "4", "0/1", "丙", "0/0", "甲"),
+                                 second.readRevisions(fields).block(TIMEOUT));
+
+                    var expected = Map.of("@revisions", "legacy", "@revisions/0", "legacy-part",
+                                          "甲", "更新", "乙", "二", "丙", winner);
+                    assertEquals(expected.keySet(), Set.copyOf(second.keys().collectList().block(TIMEOUT)));
+                    assertEquals(Set.copyOf(expected.values()), Set.copyOf(second.values().collectList().block(TIMEOUT)));
+                    assertEquals(expected, second.entries().collectMap(Map.Entry::getKey, Map.Entry::getValue).block(TIMEOUT));
+                    // size 沿用 HLEN 统计实际字段，额外包含代次、分区序号和两个变化槽。
+                    assertEquals(expected.size() + fields.size(), second.size().block(TIMEOUT).intValue());
+
+                    first.clear().block(TIMEOUT);
+                    var reset = second.readRevisions(fields).block(TIMEOUT);
+                    assertEquals(Set.of("epoch"), reset.keySet());
+                    assertNotEquals(epoch, reset.get("epoch"));
                 } finally { first.clear().block(TIMEOUT); }
             }
         } finally { factory.destroy(); }
