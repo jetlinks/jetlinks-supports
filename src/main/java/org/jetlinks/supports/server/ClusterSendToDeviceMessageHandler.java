@@ -9,7 +9,6 @@ import org.jetlinks.core.exception.DeviceOperationException;
 import org.jetlinks.core.message.*;
 import org.jetlinks.core.message.codec.EncodedMessage;
 import org.jetlinks.core.message.codec.ToDeviceMessageContext;
-import org.jetlinks.core.message.signal.ReportSignalMessage;
 import org.jetlinks.core.message.state.DeviceStateCheckMessage;
 import org.jetlinks.core.principal.Principal;
 import org.jetlinks.core.server.MessageHandler;
@@ -77,7 +76,7 @@ public class ClusterSendToDeviceMessageHandler implements Function<Message, Mono
     }
 
     private Mono<Void> handleMessage(Message msg) {
-        if (ReportSignalMessage.containsSignal(msg)) {
+        if (Message.contains(msg, Message.UplinkOnly.class)) {
             return Mono.error(new DeviceOperationException.NoStackTrace(ErrorCode.UNSUPPORTED_MESSAGE));
         }
         //异步发送
