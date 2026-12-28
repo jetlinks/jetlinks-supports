@@ -13,6 +13,7 @@ import org.jetlinks.core.device.DeviceConfigKey;
 import org.jetlinks.core.utils.Reactors;
 import org.jetlinks.core.utils.RecyclerUtils;
 import org.jetlinks.supports.cluster.SnapshotClusterCache;
+import org.jetlinks.supports.cluster.RevisionedClusterCache;
 import org.springframework.util.CollectionUtils;
 import reactor.core.publisher.BaseSubscriber;
 import reactor.core.publisher.Mono;
@@ -32,15 +33,13 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 
 @Slf4j
 public class LocalCacheClusterConfigStorage implements ConfigStorage {
     private static final Set<String> sharedKey = ConcurrentHashMap.newKeySet();
 
     public static final Value NULL = Value.simple(null);
-
-    // 与业务加载器确认的空值区分。普通读取可以复用，指定了加载器的读取还需补查业务来源。
-    private static final Mono<Value> STORAGE_MISS = Mono.<Value>empty().hide();
 
     private static final Values EMPTY_VALUES = Values.of(Collections.emptyMap());
 
@@ -152,12 +151,49 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
     public Mono<Value> getConfig(String key, Mono<Object> loader) {
         Cache cache = caches.get(key);
         if (cache != null) {
-            Mono<Value> hit = cache.getRef();
-            if (hit != null && (hit != STORAGE_MISS || loader == null)) {
+            Mono<Value> hit = loader == null ? cache.getRef() : cache.getLoadedRef();
+            if (hit != null) {
                 return hit;
             }
         }
         return Mono.deferContextual(ctx -> getOrCreateCache(key).reload(loader, ctx));
+    }
+
+    public boolean supportsRevisions() {
+        return clusterCache instanceof RevisionedClusterCache && clusterCache.supportsAtomicUpdates();
+    }
+
+    public Mono<Map<String, String>> readRevisions(Collection<String> fields) {
+        return ((RevisionedClusterCache<String, Object>) clusterCache).readRevisions(fields);
+    }
+
+    public Mono<Boolean> compareAndSetWithRevision(String key, Object expected, Object value,
+                                                   int partition, int capacity) {
+        return compareAndSetWithRevision(key, expected, Map.of(key, value), ignored -> partition, capacity);
+    }
+
+    public Mono<Boolean> compareAndSetWithRevision(String key, Object expected, Map<String, Object> updates,
+                                                   ToIntFunction<String> partition, int capacity) {
+        if (!(clusterCache instanceof RevisionedClusterCache<String, Object> revisions)) {
+            return compareAndSet(key, expected, updates);
+        }
+        return Mono.defer(() -> {
+            CacheNotify event = CacheNotify.expires(id, List.copyOf(updates.keySet()));
+            return revisions.compareAndSetWithRevision(key, expected, updates, partition, capacity)
+                .flatMap(changed -> afterCompare(changed, event))
+                .doOnError(error -> clearLocalCache(event))
+                .doOnCancel(() -> clearLocalCache(event));
+        });
+    }
+
+    /** 仅丢弃本机匹配的条目，不向其他节点重复广播。 */
+    public void invalidateLocal(java.util.function.Predicate<String> keys) {
+        caches.keySet().removeIf(keys);
+    }
+
+    /** 已知变化键时直接移除，不遍历无关条目。 */
+    public void invalidateLocal(Collection<String> keys) {
+        keys.forEach(caches::remove);
     }
 
     @Override
@@ -414,7 +450,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
             caches.clear();
         } else {
             // 旧读者由原加载任务完成。通知之后的读者必须使用新条目。
-            notify.getKeys().forEach(caches::remove);
+            invalidateLocal(notify.getKeys());
         }
         if (notify.isClear()) {
             if (doOnClear != null) {
@@ -507,6 +543,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
         volatile int version;
         volatile Value cached;
 
+        // 调试和追踪代理可能包装 getRef() 的结果。只有存储查空时才需要再调用业务加载器。
+        private boolean storageMiss;
         volatile Mono<Value> ref;
         volatile Loader loading;
         private volatile boolean writing;
@@ -539,6 +577,11 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
 
         boolean isExpired() {
             return expires > 0 && System.currentTimeMillis() - t > expires;
+        }
+
+        // 带业务加载器时必须同时观察值与空结果来源，避免并发写入时混用两个版本。
+        private synchronized Mono<Value> getLoadedRef() {
+            return storageMiss ? null : getRef();
         }
 
         Mono<Value> getRef() {
@@ -588,8 +631,8 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                 previous = loading;
                 updateTime();
                 cached = next;
-                ref = next != NULL ? Mono.just(next)
-                    : source != null && source.hasLoader ? Mono.empty() : STORAGE_MISS;
+                storageMiss = next == NULL && (source == null || !source.hasLoader);
+                ref = next == NULL ? Mono.empty() : Mono.just(next);
                 version++;
                 if (previous != null) {
                     loading = null;
@@ -616,7 +659,7 @@ public class LocalCacheClusterConfigStorage implements ConfigStorage {
                         : loading.waiting;
                 }
                 Mono<Value> hit = getRef();
-                loadOnly = hit == STORAGE_MISS && fallback != null;
+                loadOnly = hit != null && storageMiss && fallback != null;
                 if (hit != null && !loadOnly) {
                     return hit;
                 }

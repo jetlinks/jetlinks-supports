@@ -70,6 +70,26 @@ public class LocalCacheClusterConfigStorageTest {
     }
 
     @Test
+    public void invalidateLocalDropsOnlyMatchingEntriesWithoutBroadcast() {
+        Map<String, Object> backend = new HashMap<>(Map.of("a1", "old", "b", "keep"));
+        var manager = mock(EventBusStorageManager.class);
+        var storage = new LocalCacheClusterConfigStorage("test", manager, createClusterCache(backend), -1, null);
+        var keys = List.of("a1", "a2", "b");
+        storage.getConfigs(keys).block();
+
+        backend.putAll(Map.of("a1", "new", "a2", "created", "b", "remote"));
+        storage.invalidateLocal(key -> key.startsWith("a"));
+        assertEquals(Map.of("a1", "new", "a2", "created", "b", "keep"),
+                     storage.getConfigs(keys).block().getAllValues());
+
+        backend.remove("a1");
+        storage.invalidateLocal(List.of("b"));
+        assertEquals(Map.of("a1", "new", "a2", "created", "b", "remote"),
+                     storage.getConfigs(keys).block().getAllValues());
+        verify(manager, never()).doNotify(any());
+    }
+
+    @Test
     public void testDuplicateKeysOnCachedRead() {
         Map<String, Object> backend = Collections.singletonMap("id", "device-1");
         ClusterCache<String, Object> clusterCache = createClusterCache(backend);
@@ -314,6 +334,26 @@ public class LocalCacheClusterConfigStorageTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void wrappedStorageMissStillLoadsBusinessValue() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        when(remote.get(anyCollection())).thenReturn(Flux.empty());
+        var entries = new ConcurrentHashMap<String, LocalCacheClusterConfigStorage.Cache>();
+        var storage = new LocalCacheClusterConfigStorage("test", null, remote, -1, null, entries);
+        // 模拟 Reactor 调试代理在返回边界对发布器的包装。
+        entries.put("key", storage.new Cache("key") {
+            @Override Mono<Value> getRef() {
+                var ref = super.getRef();
+                return ref == null ? null : ref.hide();
+            }
+        });
+        storage.getConfigs("key", "other").block(Duration.ofSeconds(2));
+        assertEquals("value", storage.getConfig("key", Mono.just("value")).block(Duration.ofSeconds(2)).get());
+        assertEquals("value", storage.getConfig("key").block(Duration.ofSeconds(2)).get());
+        verify(remote, never()).get("key");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void plainMissStillAllowsOneSharedBusinessLoad() {
         ClusterCache<String, Object> remote = mock(ClusterCache.class);
         LocalCacheClusterConfigStorage storage = createStorage(remote);
@@ -479,6 +519,19 @@ public class LocalCacheClusterConfigStorageTest {
         assertTrue(storage.setConfig("key", "stored").block());
         assertEquals("stored", storage.getConfig("key").block().get());
         verify(remote, times(2)).get("key");
+    }
+
+    @Test
+    public void unrevisionedStorageKeepsTheOriginalConditionalWrite() {
+        ClusterCache<String, Object> remote = mock(ClusterCache.class);
+        EventBusStorageManager manager = mock(EventBusStorageManager.class);
+        when(manager.doNotify(any())).thenReturn(Mono.empty());
+        var storage = new LocalCacheClusterConfigStorage("test", manager, remote, -1, null);
+        Map<String, Object> values = Map.of("k", "new", "other", "value");
+        when(remote.compareAndSet("k", "old", values)).thenReturn(Mono.just(true));
+        assertFalse(storage.supportsRevisions());
+        assertTrue(storage.compareAndSetWithRevision("k", "old", values, key -> 0, 2).block());
+        verify(manager).doNotify(any());
     }
 
     @Test
