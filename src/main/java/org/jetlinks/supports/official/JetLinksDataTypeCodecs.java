@@ -34,6 +34,7 @@ public class JetLinksDataTypeCodecs {
         register(new JetLinksIntCodec());
         register(new JetLinksLongCodec());
         register(new JetLinksObjectCodec());
+        register(new JetLinksSignalCodec());
         register(new JetLinksStringCodec());
         register(new JetLinksPasswordCodec());
         register(new JetLinksFileCodec());

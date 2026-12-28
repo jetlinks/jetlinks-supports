@@ -8,6 +8,7 @@ import org.jetlinks.core.exception.DeviceOperationException;
 import org.jetlinks.core.message.*;
 import org.jetlinks.core.message.codec.EncodedMessage;
 import org.jetlinks.core.message.codec.ToDeviceMessageContext;
+import org.jetlinks.core.message.signal.ReportSignalMessage;
 import org.jetlinks.core.server.MessageHandler;
 import org.jetlinks.core.server.session.ChildrenDeviceSession;
 import org.jetlinks.core.server.session.DeviceSession;
@@ -63,6 +64,9 @@ public class DefaultSendToDeviceMessageHandler {
     }
 
     protected void handleDeviceMessage(DeviceMessage message) {
+        if (ReportSignalMessage.containsSignal(message)) {
+            throw new DeviceOperationException.NoStackTrace(ErrorCode.UNSUPPORTED_MESSAGE);
+        }
         String deviceId = message.getDeviceId();
         DeviceSession session = sessionManager.getSession(deviceId);
         //在当前服务
