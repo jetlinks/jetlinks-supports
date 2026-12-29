@@ -63,6 +63,9 @@ public class DefaultSendToDeviceMessageHandler {
     }
 
     protected void handleDeviceMessage(DeviceMessage message) {
+        if (Message.contains(message, Message.UplinkOnly.class)) {
+            throw new DeviceOperationException.NoStackTrace(ErrorCode.UNSUPPORTED_MESSAGE);
+        }
         String deviceId = message.getDeviceId();
         DeviceSession session = sessionManager.getSession(deviceId);
         //在当前服务

@@ -76,6 +76,9 @@ public class ClusterSendToDeviceMessageHandler implements Function<Message, Mono
     }
 
     private Mono<Void> handleMessage(Message msg) {
+        if (Message.contains(msg, Message.UplinkOnly.class)) {
+            return Mono.error(new DeviceOperationException.NoStackTrace(ErrorCode.UNSUPPORTED_MESSAGE));
+        }
         //异步发送
         if (msg.getHeaderOrDefault(Headers.async)) {
             return Mono.deferContextual(ctx -> {
