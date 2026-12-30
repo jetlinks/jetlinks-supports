@@ -37,7 +37,7 @@ class MVStoreQueue<T> implements FileQueue<T> {
     private MVMap<Long, T> mvMap;
 
     private volatile long index = 0;
-    private boolean closed = false;
+    private volatile boolean closed;
 
     private final String name;
 
@@ -72,11 +72,14 @@ class MVStoreQueue<T> implements FileQueue<T> {
     }
 
     protected void open() {
-        if (!loading.compareAndSet(false, true) || closed) {
+        if (!loading.compareAndSet(false, true)) {
             return;
         }
         loadLock.writeLock().lock();
         try {
+            if (closed) {
+                return;
+            }
             try {
                 if (store != null && !store.isClosed()) {
                     store.close(1000);
@@ -158,8 +161,12 @@ class MVStoreQueue<T> implements FileQueue<T> {
         do {
             loadLock.readLock().lock();
             try {
+                checkClose();
                 return call.call();
             } catch (Throwable e) {
+                if (closed) {
+                    throw e;
+                }
                 error = e;
                 if (retry == 0) {
                     log.warn("operation mvstore [{}] failed! try reopening...", storageFile, e);
@@ -177,11 +184,14 @@ class MVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public void flush() {
-        if (store.isClosed()) {
-            return;
+        loadLock.readLock().lock();
+        try {
+            if (!closed && !store.isClosed()) {
+                store.compactFile((int) Duration.ofSeconds(30).toMillis());
+            }
+        } finally {
+            loadLock.readLock().unlock();
         }
-        // store.commit();
-        store.compactFile((int) Duration.ofSeconds(30).toMillis());
     }
 
     @Override
@@ -213,16 +223,22 @@ class MVStoreQueue<T> implements FileQueue<T> {
     }
 
     @Override
-    public synchronized void close() {
-        if (closed || store == null || store.isClosed()) {
-            return;
+    public void close() {
+        if (loadLock.getReadHoldCount() != 0) {
+            throw new IllegalStateException("Cannot close a file queue from its own operation");
         }
-        if (size() < 100_0000) {
-            store.close(-1);
-        } else {
-            store.close(20_000);
+        loadLock.writeLock().lock();
+        try {
+            if (closed || store == null) {
+                return;
+            }
+            closed = true;
+            if (!store.isClosed()) {
+                store.close(mvMap.size() < 100_0000 ? -1 : 20_000);
+            }
+        } finally {
+            loadLock.writeLock().unlock();
         }
-        closed = true;
     }
 
     private void checkClose() {
@@ -270,7 +286,13 @@ class MVStoreQueue<T> implements FileQueue<T> {
 
             @Override
             public void remove() {
-                mvMap.remove(cursor.getKey());
+                loadLock.readLock().lock();
+                try {
+                    checkClose();
+                    mvMap.remove(cursor.getKey());
+                } finally {
+                    loadLock.readLock().unlock();
+                }
             }
         };
     }

@@ -18,7 +18,6 @@ import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -41,7 +40,7 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
     private final Map<String, Object> options;
     private final int concurrency;
     private final AtomicBoolean loading = new AtomicBoolean();
-    private final ReadWriteLock loadLock = new ReentrantReadWriteLock();
+    private final ReentrantReadWriteLock loadLock = new ReentrantReadWriteLock();
     private boolean closed;
 
     @SneakyThrows
@@ -117,8 +116,14 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
         do {
             loadLock.readLock().lock();
             try {
+                if (closed) {
+                    throw new IllegalStateException("file queue " + name + " is closed");
+                }
                 return call.call();
             } catch (Throwable e) {
+                if (closed) {
+                    throw e;
+                }
                 error = e;
                 log.warn("operation mvstore failed!", e);
             } finally {
@@ -131,25 +136,35 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public void close() {
-        if (closed || store.isClosed()) {
-            return;
+        if (loadLock.getReadHoldCount() != 0) {
+            throw new IllegalStateException("Cannot close a file queue from its own operation");
         }
-        closed = true;
-        if (size() >= 100_0000) {
-            store.close(20_000);
-        } else {
-            store.close(-1);
+        loadLock.writeLock().lock();
+        try {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            if (!store.isClosed()) {
+                long size = queues.stream().mapToLong(MVStoreQueue::size).sum();
+                store.close(size < 100_0000 ? -1 : 20_000);
+            }
+        } finally {
+            loadLock.writeLock().unlock();
+            QUEUE_HOLDER.remove();
         }
-        QUEUE_HOLDER.remove();
     }
 
     @Override
     public void flush() {
-        if (store.isClosed()) {
-            return;
+        loadLock.readLock().lock();
+        try {
+            if (!closed && !store.isClosed()) {
+                store.compactFile((int) Duration.ofSeconds(30).toMillis());
+            }
+        } finally {
+            loadLock.readLock().unlock();
         }
-        // store.commit();
-        store.compactFile((int) Duration.ofSeconds(30).toMillis());
     }
 
     @Override
