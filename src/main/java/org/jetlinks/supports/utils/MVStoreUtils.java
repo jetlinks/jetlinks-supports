@@ -6,11 +6,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.h2.mvstore.*;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.Consumer;
 import java.util.function.Function;
 
 @Slf4j
@@ -23,7 +24,7 @@ public class MVStoreUtils {
     }
 
     /**
-     * 文件仍被占用时直接抛出锁冲突异常。原持有者关闭后，调用方可以重新打开同一路径。
+     * 仅对明确的文件损坏尝试恢复。文件被占用或备份失败时保留原文件并向调用方抛出异常。
      */
     public static MVStore open(File file,
                                String operationName,
@@ -31,6 +32,9 @@ public class MVStoreUtils {
         return new MVStoreOpeningImpl(file, operationName, customizer).open();
     }
 
+    /**
+     * 初始化成功后由调用方管理存储。初始化失败时释放本次打开的实例并传播原异常，不重放回调。
+     */
     public static <T> T open(File file,
                              String operationName,
                              Function<MVStore.Builder, MVStore.Builder> customizer,
@@ -102,84 +106,85 @@ public class MVStoreUtils {
             if (!file.getParentFile().exists()) {
                 boolean ignore = file.getParentFile().mkdirs();
             }
-            T res;
+            MVStore store = openStore();
             try {
-                MVStore store = open0(customizer);
-                //执行自定义操作,如果报错也尝试恢复文件.
-                res = handler.apply(store);
+                T res = handler.apply(store);
                 fireEvent(Action.success);
                 return res;
-            } catch (Throwable e) {
-                this.error = null;
-                if (isFileLocked(e) || !file.exists()) {
-                    throw e;
+            } catch (Throwable failure) {
+                // The caller has not taken ownership. Do not commit a partially initialized store.
+                try {
+                    store.closeImmediately();
+                } catch (Throwable closeError) {
+                    failure.addSuppressed(closeError);
                 }
-                return tryRecovery(customizer, e, handler);
+                throw failure;
             }
         }
 
-        private static boolean isFileLocked(Throwable error) {
-            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+        private MVStore openStore() {
+            MVStore.Builder builder = builder();
+            try {
+                return builder.open();
+            } catch (MVStoreException failure) {
+                if (!isCorrupt(failure) || !file.exists()) {
+                    throw failure;
+                }
+                return tryRecovery(failure);
+            }
+        }
+
+        private static boolean isCorrupt(MVStoreException failure) {
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
                 if (cause instanceof MVStoreException ex && ex.getErrorCode() == DataUtils.ERROR_FILE_LOCKED) {
-                    return true;
+                    return false;
                 }
             }
-            return false;
+            return switch (failure.getErrorCode()) {
+                case DataUtils.ERROR_FILE_CORRUPT, DataUtils.ERROR_CHUNK_NOT_FOUND, DataUtils.ERROR_BLOCK_NOT_FOUND -> true;
+                default -> false;
+            };
         }
 
-        @SuppressWarnings("all")
-        private File backup() {
-            File backup = new File(file.getParentFile(), file.getName() + ".backup." + LocalDateTime
-                .now()
-                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HH-mm-ss")));
-
-            file.renameTo(backup);
-
-            return backup;
-        }
-
-        private <T> T tryRecovery(Function<MVStore.Builder, MVStore.Builder> customizer,
-                                  Throwable reason,
-                                  Function<MVStore, T> handler) {
+        private MVStore tryRecovery(MVStoreException reason) {
             try {
                 log.warn("try recovery mvstore:{}", file);
                 MVStoreTool.compactCleanUp(file.getAbsolutePath());
                 MVStoreTool.compact(file.getAbsolutePath(), false);
-                log.warn("recovery mvstore:{} complete", file);
-                return handler.apply(open0(customizer));
-            } catch (Throwable err) {
+                return builder().open();
+            } catch (MVStoreException err) {
                 err.addSuppressed(reason);
-                // Another owner may have opened the file while recovery was starting.
-                if (isFileLocked(err)) {
+                if (!isCorrupt(err)) {
                     throw err;
                 }
                 this.error = err;
                 fireEvent(Action.recoverFail);
+                File destination = new File(file.getParentFile(), file.getName() + ".backup." + LocalDateTime
+                    .now()
+                    .format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HH-mm-ss")));
                 try {
-                    this.error = null;
-                    backup = backup();
-                    fireEvent(Action.backup);
-                } catch (Throwable error) {
-                    error.addSuppressed(err);
-                    this.error = err;
+                    Files.move(file.toPath(), destination.toPath());
+                } catch (IOException | RuntimeException moveError) {
+                    err.addSuppressed(moveError);
+                    this.error = moveError;
                     fireEvent(Action.backupFail);
+                    throw err;
                 }
-                boolean ignore = file.delete();
-                return handler.apply(open0(customizer));
+                backup = destination;
+                error = null;
+                fireEvent(Action.backup);
+                return builder().open();
             }
-
         }
 
-
-        private MVStore open0(Function<MVStore.Builder, MVStore.Builder> customizer) {
+        private MVStore.Builder builder() {
             MVStore.Builder builder = new MVStore.Builder()
                 .fileName(file.getAbsolutePath())
                 //64MB
                 .autoCommitBufferSize(64 * 1024)
                 .keysPerPage(1024)
                 .cacheSize(64);
-            builder = customizer.apply(builder);
-            return builder.open();
+            return customizer.apply(builder);
         }
     }
 
