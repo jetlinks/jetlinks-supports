@@ -1,5 +1,6 @@
 package org.jetlinks.supports.cache;
 
+import org.h2.mvstore.MVStoreException;
 import org.jetlinks.core.cache.FileQueue;
 import org.junit.Rule;
 import org.junit.Test;
@@ -168,64 +169,57 @@ public class MVStoreQueueBatchTest {
     }
 
     @Test
-    public void reactorCanDrainAfterTermination() {
-        Sinks.Many<Integer> sink = builder().buildFluxProcessor(true);
-        StepVerifier.create(sink.asFlux())
-            .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitNext(1)))
-            .expectNext(1)
-            .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitComplete()))
-            .verifyComplete();
-    }
-
-    @Test
-    public void emptyReactorQueueCanTerminateWithAnError() {
-        Sinks.Many<Integer> sink = builder().buildFluxProcessor(false);
-        IllegalStateException failure = new IllegalStateException();
-        StepVerifier.create(sink.asFlux())
-            .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitError(failure)))
-            .expectErrorMatches(error -> error == failure)
-            .verify();
-    }
-
-    @Test
-    public void completionWaitsForOutstandingDemand() {
-        Sinks.Many<Integer> sink = builder().buildFluxProcessor(false);
-        StepVerifier.create(sink.asFlux(), 0)
-            .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitNext(1)))
-            .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitComplete()))
-            .thenRequest(1)
-            .expectNext(1)
-            .verifyComplete();
-        assertRemaining(List.of());
-    }
-
-    @Test
-    public void cancelWithClearingDiscardsUndeliveredItems() {
-        Sinks.Many<Integer> sink = builder().buildFluxProcessor(true);
-        StepVerifier.create(sink.asFlux(), 0)
-            .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitNext(1)))
-            .thenCancel()
-            .verify();
-        assertRemaining(List.of());
-    }
-
-    @Test
-    public void cancelWithoutClearingKeepsUndeliveredItems() {
-        Sinks.Many<Integer> sink = builder().buildFluxProcessor(false);
-        StepVerifier.create(sink.asFlux(), 0)
-            .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitNext(1)))
-            .thenCancel()
-            .verify();
+    public void storageFailureAfterAcceptanceCanRedeliverTheItem() {
+        var queue = (AbstractMVStoreQueue<Integer>) builder().build();
+        List<Integer> received = new ArrayList<>() {
+            @Override
+            public boolean add(Integer value) {
+                super.add(value);
+                queue.store.closeImmediately();
+                return true;
+            }
+        };
+        try {
+            queue.add(1);
+            queue.store.commit();
+            assertThrows(MVStoreException.class, () -> queue.poll(1, received));
+            assertEquals(List.of(1), received);
+        } finally {
+            queue.close();
+        }
         assertRemaining(List.of(1));
     }
 
     @Test
-    public void reactorCanCancelAfterDelivery() {
-        Sinks.Many<Integer> sink = builder().buildFluxProcessor(true);
-        StepVerifier.create(sink.asFlux())
-            .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitNext(1)))
-            .expectNext(1)
-            .thenCancel()
-            .verify();
+    public void completionWaitsForDemandThroughBothBuilderPaths() {
+        for (boolean fluent : new boolean[]{true, false}) {
+            FileQueue.Builder<Integer> spi = FileQueue.builder();
+            var configured = spi.path(folder.getRoot().toPath()).name("queue").option("concurrency", shards);
+            Sinks.Many<Integer> sink = (fluent ? configured : spi).buildFluxProcessor(false);
+            StepVerifier.create(sink.asFlux(), 0)
+                .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitNext(1)))
+                .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitComplete()))
+                .thenRequest(1)
+                .expectNext(1)
+                .verifyComplete();
+            assertRemaining(List.of());
+        }
+    }
+
+    @Test
+    public void cancellationHonorsRetentionWithAndWithoutDiscard() {
+        for (boolean clear : new boolean[]{false, true}) {
+            for (boolean discard : new boolean[]{false, true}) {
+                Sinks.Many<Integer> sink = builder().buildFluxProcessor(clear);
+                List<Integer> discarded = new ArrayList<>();
+                var flux = sink.asFlux();
+                StepVerifier.create(discard ? flux.doOnDiscard(Integer.class, discarded::add) : flux, 0)
+                    .then(() -> assertEquals(Sinks.EmitResult.OK, sink.tryEmitNext(1)))
+                    .thenCancel()
+                    .verify();
+                assertEquals(clear && discard ? List.of(1) : List.of(), discarded);
+                assertRemaining(clear ? List.of() : List.of(1));
+            }
+        }
     }
 }

@@ -5,12 +5,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.h2.mvstore.*;
 import org.h2.mvstore.type.DataType;
 import org.jetlinks.core.cache.FileQueue;
-import org.jetlinks.core.cache.FileQueueProxy;
 import org.jetlinks.core.config.ConfigKey;
 import org.jetlinks.core.utils.ConverterUtils;
 import org.jetlinks.supports.utils.MVStoreUtils;
 import org.springframework.util.Assert;
-import reactor.core.publisher.Sinks;
 
 import javax.annotation.Nonnull;
 import java.nio.file.Files;
@@ -313,7 +311,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
                     if (value == null) {
                         break;
                     }
-                    // Keep the entry until the caller accepts it. Never replay a partially delivered batch.
+                    // Acceptance and durable removal are separate. A storage failure between them can redeliver this item.
                     if (!container.add(value)) {
                         return new BatchResult(n, true);
                     }
@@ -379,43 +377,6 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
         public <V> FileQueue.Builder<T> option(ConfigKey<V> key, V value) {
             this.options.put(key.getName(), value);
             return this;
-        }
-
-        @Override
-        public Sinks.Many<T> buildFluxProcessor(boolean clearWhenDispose) {
-            // Reactor signals termination before draining outstanding demand. Cancellation calls clear().
-            var queue = new FileQueueProxy<T>(build()) {
-                private volatile boolean terminating;
-
-                @Override
-                public void close() {
-                    terminating = true;
-                    if (isEmpty()) {
-                        super.close();
-                    }
-                }
-
-                @Override
-                public T poll() {
-                    T value = super.poll();
-                    if (terminating && isEmpty()) {
-                        super.close();
-                    }
-                    return value;
-                }
-
-                @Override
-                public void clear() {
-                    try {
-                        if (clearWhenDispose) {
-                            super.clear();
-                        }
-                    } finally {
-                        super.close();
-                    }
-                }
-            };
-            return Sinks.unsafe().many().unicast().onBackpressureBuffer(queue, queue::close);
         }
 
         @Override

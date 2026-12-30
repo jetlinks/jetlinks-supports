@@ -13,7 +13,7 @@ import java.util.function.Supplier;
 abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
 
     private final ReentrantReadWriteLock loadLock = new ReentrantReadWriteLock();
-    private boolean closed;
+    private volatile boolean closing;
     final String name;
     MVStore store;
 
@@ -39,11 +39,10 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
             return operation.get();
         }
         for (;;) {
-            loadLock.readLock().lock();
+            if (!enter()) {
+                return afterClose.get();
+            }
             try {
-                if (closed) {
-                    return afterClose.get();
-                }
                 if (!store.isClosed()) {
                     return operation.get();
                 }
@@ -55,13 +54,29 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
             checkNotInOperation();
             loadLock.writeLock().lock();
             try {
-                if (!closed && store.isClosed()) {
+                if (!closing && store.isClosed()) {
                     store = openStore();
                 }
             } finally {
                 loadLock.writeLock().unlock();
             }
         }
+    }
+
+    private boolean enter() {
+        if (closing && loadLock.getReadHoldCount() == 0) {
+            return false;
+        }
+        // A queued close must not block a transfer from another queue whose close is also waiting.
+        // tryLock bypasses queued writers. Recheck admission under the lock in case close just started.
+        if (!loadLock.readLock().tryLock()) {
+            loadLock.readLock().lock();
+        }
+        if (closing && loadLock.getReadHoldCount() == 1) {
+            loadLock.readLock().unlock();
+            return false;
+        }
+        return true;
     }
 
     // A batch still owns its current item while the destination decides whether to accept it.
@@ -76,7 +91,7 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
         checkNotInOperation();
         loadLock.writeLock().lock();
         try {
-            if (!closed) {
+            if (!closing) {
                 if (store != null && store.isClosed()) {
                     store = openStore();
                 }
@@ -95,13 +110,10 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
     @Override
     public void close() {
         checkNotInOperation();
+        closing = true;
         loadLock.writeLock().lock();
         try {
-            if (closed || store == null) {
-                return;
-            }
-            closed = true;
-            if (!store.isClosed()) {
+            if (store != null && !store.isClosed()) {
                 store.close(sizeInStore() < 1_000_000 ? -1 : 20_000);
             }
         } finally {
@@ -111,9 +123,11 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public void flush() {
-        loadLock.readLock().lock();
+        if (!enter()) {
+            return;
+        }
         try {
-            if (!closed && store != null && !store.isClosed()) {
+            if (store != null && !store.isClosed()) {
                 store.compactFile((int) Duration.ofSeconds(30).toMillis());
             }
         } finally {

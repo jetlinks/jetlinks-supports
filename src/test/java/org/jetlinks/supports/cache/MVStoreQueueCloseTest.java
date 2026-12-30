@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -24,8 +25,11 @@ public class MVStoreQueueCloseTest {
     public final TemporaryFolder folder = new TemporaryFolder();
 
     private FileQueue<Integer> open(int shards) {
+        return open(shards, "queue-" + shards);
+    }
+
+    private FileQueue<Integer> open(int shards, String name) {
         Path dir = folder.getRoot().toPath();
-        String name = "queue-" + shards;
         return shards == 1
             ? new MVStoreQueue<>(dir, name, Map.of())
             : new ConcurrencyMVStoreQueue<>(dir, name, Map.of(), shards);
@@ -67,7 +71,69 @@ public class MVStoreQueueCloseTest {
         queue.add(1);
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch resume = new CountDownLatch(1);
-        FutureTask<Integer> poll = new FutureTask<>(() -> queue.poll(1, new ArrayList<Integer>() {
+        var poll = transfer(queue, queue, entered, resume);
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        FutureTask<Void> close = new FutureTask<>(queue::close, null);
+        FutureTask<Void> write = new FutureTask<>(() -> assertThrows(IllegalStateException.class, () -> queue.add(2)), null);
+        try {
+            awaitBlocked(start(close));
+            start(write);
+            write.get(5, TimeUnit.SECONDS);
+        } finally {
+            resume.countDown();
+        }
+        assertEquals(1, (int) poll.get(5, TimeUnit.SECONDS));
+        close.get(5, TimeUnit.SECONDS);
+        FileQueue<Integer> reopened = open(1);
+        try {
+            assertEquals(Integer.valueOf(1), reopened.poll());
+            assertTrue(reopened.isEmpty());
+        } finally {
+            reopened.close();
+        }
+    }
+
+    @Test
+    public void closingQueuesRejectOppositeTransfersAndRetainBothItems() throws Exception {
+        for (int shards : new int[]{1, 3}) {
+            FileQueue<Integer> a = open(shards, "a-" + shards);
+            FileQueue<Integer> b = open(shards, "b-" + shards);
+            a.add(1);
+            b.add(2);
+            CountDownLatch entered = new CountDownLatch(2);
+            CountDownLatch resume = new CountDownLatch(1);
+            var ab = transfer(a, b, entered, resume);
+            var ba = transfer(b, a, entered, resume);
+            var closeA = new FutureTask<Void>(a::close, null);
+            var closeB = new FutureTask<Void>(b::close, null);
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                awaitBlocked(start(closeA));
+                awaitBlocked(start(closeB));
+            } finally {
+                resume.countDown();
+            }
+            for (var transfer : List.of(ab, ba)) {
+                ExecutionException failure = assertThrows(ExecutionException.class, () -> transfer.get(5, TimeUnit.SECONDS));
+                assertTrue(failure.getCause() instanceof IllegalStateException);
+            }
+            closeA.get(5, TimeUnit.SECONDS);
+            closeB.get(5, TimeUnit.SECONDS);
+            for (String name : List.of("a", "b")) {
+                FileQueue<Integer> reopened = open(shards, name + "-" + shards);
+                try {
+                    assertEquals(Integer.valueOf(name.equals("a") ? 1 : 2), reopened.poll());
+                    assertTrue(reopened.isEmpty());
+                } finally {
+                    reopened.close();
+                }
+            }
+        }
+    }
+
+    private static FutureTask<Integer> transfer(FileQueue<Integer> from, FileQueue<Integer> to,
+                                                CountDownLatch entered, CountDownLatch resume) {
+        var task = new FutureTask<>(() -> from.poll(1, new ArrayList<Integer>() {
             @Override
             public boolean add(Integer value) {
                 entered.countDown();
@@ -76,30 +142,11 @@ public class MVStoreQueueCloseTest {
                 } catch (InterruptedException e) {
                     throw new AssertionError(e);
                 }
-                queue.add(3);
-                return super.add(value);
+                return to.add(value);
             }
         }));
-        start(poll);
-        assertTrue(entered.await(5, TimeUnit.SECONDS));
-        FutureTask<Void> close = new FutureTask<>(queue::close, null);
-        FutureTask<Void> write = new FutureTask<>(() -> assertThrows(IllegalStateException.class, () -> queue.add(2)), null);
-        try {
-            awaitBlocked(start(close));
-            awaitBlocked(start(write));
-        } finally {
-            resume.countDown();
-        }
-        assertEquals(1, (int) poll.get(5, TimeUnit.SECONDS));
-        close.get(5, TimeUnit.SECONDS);
-        write.get(5, TimeUnit.SECONDS);
-        FileQueue<Integer> reopened = open(1);
-        try {
-            assertEquals(Integer.valueOf(3), reopened.poll());
-            assertTrue(reopened.isEmpty());
-        } finally {
-            reopened.close();
-        }
+        start(task);
+        return task;
     }
 
     private static Thread start(Runnable task) {
