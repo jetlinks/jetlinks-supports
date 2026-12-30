@@ -218,7 +218,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
 
     @Override
     public boolean addAll(@Nonnull Collection<? extends T> c) {
-        return operationInStore(() -> {
+        return operationInStore(() -> inBatch(() -> {
             writeLock.lock();
             try {
                 for (T value : c) {
@@ -228,7 +228,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
             } finally {
                 writeLock.unlock();
             }
-        });
+        }));
     }
 
     @Override
@@ -298,7 +298,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
             return BatchResult.EMPTY;
         }
         checkNotInOperation();
-        return operationInStore(() -> {
+        return operationInStore(() -> inBatch(() -> {
             pollLock.lock();
             try {
                 int n = 0;
@@ -322,7 +322,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
             } finally {
                 pollLock.unlock();
             }
-        }, () -> BatchResult.EMPTY);
+        }), () -> BatchResult.EMPTY);
     }
 
     @Override

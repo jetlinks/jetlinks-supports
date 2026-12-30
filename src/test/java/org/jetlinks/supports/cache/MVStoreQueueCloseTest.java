@@ -94,6 +94,56 @@ public class MVStoreQueueCloseTest {
     }
 
     @Test
+    public void oppositeBatchCallbacksCannotWaitForEachOthersExclusiveLock() throws Exception {
+        for (int shards : new int[]{1, 3}) {
+            FileQueue<Integer> a = open(shards, "left-" + shards);
+            FileQueue<Integer> b = open(shards, "right-" + shards);
+            a.add(1);
+            b.add(2);
+            var entered = new CountDownLatch(2);
+            var checked = new CountDownLatch(2);
+            var ab = checkCallback(a, b, entered, checked);
+            var ba = checkCallback(b, a, entered, checked);
+            assertEquals(0, (int) ab.get(5, TimeUnit.SECONDS));
+            assertEquals(0, (int) ba.get(5, TimeUnit.SECONDS));
+            try {
+                assertEquals(Integer.valueOf(1), a.poll());
+                assertEquals(Integer.valueOf(2), b.poll());
+                assertTrue(a.add(3));
+                assertTrue(b.add(4));
+            } finally {
+                a.close();
+                b.close();
+            }
+        }
+    }
+
+    private static FutureTask<Integer> checkCallback(FileQueue<Integer> from, FileQueue<Integer> to,
+                                                     CountDownLatch entered, CountDownLatch checked) {
+        var task = new FutureTask<>(() -> from.poll(1, new ArrayList<Integer>() {
+            @Override
+            public boolean add(Integer value) {
+                awaitBoth(entered);
+                assertThrows(IllegalStateException.class, to::clear);
+                assertThrows(IllegalStateException.class, to::close);
+                awaitBoth(checked);
+                return false;
+            }
+        }));
+        start(task);
+        return task;
+    }
+
+    private static void awaitBoth(CountDownLatch latch) {
+        latch.countDown();
+        try {
+            assertTrue(latch.await(5, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
     public void closingQueuesRejectOppositeTransfersAndRetainBothItems() throws Exception {
         for (int shards : new int[]{1, 3}) {
             FileQueue<Integer> a = open(shards, "a-" + shards);

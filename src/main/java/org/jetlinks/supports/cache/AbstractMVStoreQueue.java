@@ -12,6 +12,7 @@ import java.util.function.Supplier;
  */
 abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
 
+    private static final ThreadLocal<Boolean> IN_BATCH = new ThreadLocal<>();
     private final ReentrantReadWriteLock loadLock = new ReentrantReadWriteLock();
     private volatile boolean closing;
     final String name;
@@ -51,8 +52,7 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
             }
 
             // Recover before starting an operation. A failed callback may already have transferred a prefix.
-            checkNotInOperation();
-            loadLock.writeLock().lock();
+            lockExclusive(false);
             try {
                 if (!closing && store.isClosed()) {
                     store = openStore();
@@ -60,6 +60,33 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
             } finally {
                 loadLock.writeLock().unlock();
             }
+        }
+    }
+
+    static <R> R inBatch(Supplier<R> operation) {
+        if (IN_BATCH.get() != null) {
+            return operation.get();
+        }
+        IN_BATCH.set(true);
+        try {
+            return operation.get();
+        } finally {
+            IN_BATCH.remove();
+        }
+    }
+
+    private void lockExclusive(boolean close) {
+        checkNotInOperation();
+        // Two collection callbacks can each hold a different queue's read lock. Neither may wait for the other.
+        boolean inBatch = IN_BATCH.get() != null;
+        if (inBatch && !loadLock.writeLock().tryLock()) {
+            throw new IllegalStateException("Cannot wait for file queue " + name + " from a batch callback");
+        }
+        if (close) {
+            closing = true;
+        }
+        if (!inBatch) {
+            loadLock.writeLock().lock();
         }
     }
 
@@ -88,8 +115,7 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public void clear() {
-        checkNotInOperation();
-        loadLock.writeLock().lock();
+        lockExclusive(false);
         try {
             if (!closing) {
                 if (store != null && store.isClosed()) {
@@ -109,9 +135,7 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public void close() {
-        checkNotInOperation();
-        closing = true;
-        loadLock.writeLock().lock();
+        lockExclusive(true);
         try {
             if (store != null && !store.isClosed()) {
                 store.close(sizeInStore() < 1_000_000 ? -1 : 20_000);
