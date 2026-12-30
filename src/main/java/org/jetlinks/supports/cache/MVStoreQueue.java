@@ -5,21 +5,19 @@ import lombok.extern.slf4j.Slf4j;
 import org.h2.mvstore.*;
 import org.h2.mvstore.type.DataType;
 import org.jetlinks.core.cache.FileQueue;
+import org.jetlinks.core.cache.FileQueueProxy;
 import org.jetlinks.core.config.ConfigKey;
 import org.jetlinks.core.utils.ConverterUtils;
 import org.jetlinks.supports.utils.MVStoreUtils;
 import org.springframework.util.Assert;
+import reactor.core.publisher.Sinks;
 
 import javax.annotation.Nonnull;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.Callable;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * 基于 <a href="http://www.h2database.com/html/mvstore.html">h2database mvstore</a>实现的本地队列,可使用此队列进行数据本地持久化
@@ -27,26 +25,20 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * @param <T> Type
  */
 @Slf4j
-class MVStoreQueue<T> implements FileQueue<T> {
+class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
 
     @SuppressWarnings("all")
     private final static AtomicLongFieldUpdater<MVStoreQueue> INDEX =
         AtomicLongFieldUpdater.newUpdater(MVStoreQueue.class, "index");
 
-    MVStore store;
     private MVMap<Long, T> mvMap;
 
     private volatile long index = 0;
-    private volatile boolean closed;
-
-    private final String name;
 
     private final Path storageFile;
 
     private final Map<String, Object> options;
 
-    private final AtomicBoolean loading = new AtomicBoolean();
-    private final ReentrantReadWriteLock loadLock = new ReentrantReadWriteLock();
     private final ReentrantLock pollLock = new ReentrantLock();
     private final ReentrantLock writeLock = new ReentrantLock();
 
@@ -54,16 +46,16 @@ class MVStoreQueue<T> implements FileQueue<T> {
     MVStoreQueue(Path filePath,
                  String name,
                  Map<String, Object> options) {
+        super(name);
         Files.createDirectories(filePath);
-        this.name = name;
         this.storageFile = filePath.resolve(name);
         this.options = options;
-        open();
+        store = openStore();
     }
 
     MVStoreQueue(MVMap<Long, T> mvMap) {
+        super(mvMap.getName());
         this.storageFile = null;
-        this.name = mvMap.getName();
         this.options = null;
         this.mvMap = mvMap;
         if (!mvMap.isEmpty()) {
@@ -71,43 +63,25 @@ class MVStoreQueue<T> implements FileQueue<T> {
         }
     }
 
-    protected void open() {
-        if (!loading.compareAndSet(false, true)) {
-            return;
-        }
-        loadLock.writeLock().lock();
-        try {
-            if (closed) {
-                return;
-            }
-            try {
-                if (store != null && !store.isClosed()) {
-                    store.close(1000);
+    @Override
+    MVStore openStore() {
+        return MVStoreUtils.open(
+            storageFile.toFile(),
+            name,
+            builder -> applyStoreOptions(builder, options, 16, 32 * 1024)
+                .backgroundExceptionHandler(((t, e) -> log.warn("{} UncaughtException", name, e))),
+            store -> {
+                Object type = options.get("valueType");
+                MVMap.Builder<Long, T> mapBuilder = new MVMap.Builder<>();
+                if (type instanceof DataType) {
+                    mapBuilder.valueType(((DataType<T>) type));
                 }
-            } catch (Throwable ignore) {
-            }
-            store = MVStoreUtils.open(
-                storageFile.toFile(),
-                name,
-                builder -> applyStoreOptions(builder, options, 16, 32 * 1024)
-                    .backgroundExceptionHandler(((t, e) -> log.warn("{} UncaughtException", name, e))),
-                store -> {
-                    Object type = options.get("valueType");
-                    MVMap.Builder<Long, T> mapBuilder = new MVMap.Builder<>();
-                    if (type instanceof DataType) {
-                        mapBuilder.valueType(((DataType<T>) type));
-                    }
-                    mvMap = MVStoreUtils.openMap(store, "queue", mapBuilder);
-                    if (!mvMap.isEmpty() && index == 0) {
-                        INDEX.set(this, mvMap.lastKey());
-                    }
-                    return store;
-                });
-
-        } finally {
-            loadLock.writeLock().unlock();
-            loading.set(false);
-        }
+                mvMap = MVStoreUtils.openMap(store, "queue", mapBuilder);
+                if (!mvMap.isEmpty() && index == 0) {
+                    INDEX.set(this, mvMap.lastKey());
+                }
+                return store;
+            });
     }
 
     static MVStore.Builder applyStoreOptions(MVStore.Builder builder,
@@ -151,125 +125,35 @@ class MVStoreQueue<T> implements FileQueue<T> {
         return fromProperty == null || fromProperty.isEmpty() ? null : fromProperty;
     }
 
-    @SneakyThrows
-    private <X> X operationInStore(Callable<X> call) {
-        if (store == null) {
-            return call.call();
-        }
-        int retry = 0;
-        Throwable error;
-        do {
-            loadLock.readLock().lock();
-            try {
-                checkClose();
-                return call.call();
-            } catch (Throwable e) {
-                if (closed) {
-                    throw e;
-                }
-                error = e;
-                if (retry == 0) {
-                    log.warn("operation mvstore [{}] failed! try reopening...", storageFile, e);
-                }
-            } finally {
-                loadLock.readLock().unlock();
-            }
-            open();
-        } while (retry++ == 0);
-
-        throw error;
-
-    }
-
-
-    @Override
-    public void flush() {
-        loadLock.readLock().lock();
-        try {
-            if (!closed && !store.isClosed()) {
-                store.compactFile((int) Duration.ofSeconds(30).toMillis());
-            }
-        } finally {
-            loadLock.readLock().unlock();
-        }
-    }
-
     @Override
     public T removeFirst() {
-        checkClose();
-        pollLock.lock();
-        try {
-            return operationInStore(() -> {
-                Long key = mvMap.firstKey();
-                return key == null ? null : mvMap.remove(key);
-            });
-        } finally {
-            pollLock.unlock();
-        }
+        return poll();
     }
 
     @Override
     public T removeLast() {
-        checkClose();
-        pollLock.lock();
-        try {
-            return operationInStore(() -> {
-                Long key = mvMap.lastKey();
-                return key == null ? null : mvMap.remove(key);
-            });
-        } finally {
-            pollLock.unlock();
-        }
+        return pollOne(false);
     }
 
     @Override
-    public void close() {
-        if (loadLock.getReadHoldCount() != 0) {
-            throw new IllegalStateException("Cannot close a file queue from its own operation");
-        }
-        loadLock.writeLock().lock();
-        try {
-            if (closed || store == null) {
-                return;
-            }
-            closed = true;
-            if (!store.isClosed()) {
-                store.close(mvMap.size() < 100_0000 ? -1 : 20_000);
-            }
-        } finally {
-            loadLock.writeLock().unlock();
-        }
-    }
-
-    private void checkClose() {
-        if (closed) {
-            throw new IllegalStateException("file queue " + name + " is closed");
-        }
-    }
-
-    @Override
-    public int size() {
-        checkClose();
-        return operationInStore(mvMap::size);
+    int sizeInStore() {
+        return mvMap.size();
     }
 
     @Override
     public boolean isEmpty() {
-        checkClose();
-        return operationInStore(mvMap::isEmpty);
+        return operationInStore(() -> mvMap.isEmpty(), () -> true);
     }
 
     @Override
     public boolean contains(Object o) {
-        checkClose();
-        return operationInStore(() -> mvMap.containsValue(o));
+        return operationInStore(() -> mvMap.containsValue(o), () -> false);
     }
 
     @Override
     @Nonnull
     public Iterator<T> iterator() {
-        checkClose();
-        Cursor<Long, T> cursor = mvMap.cursor(null, null, false);
+        Cursor<Long, T> cursor = operationInStore(() -> mvMap.cursor(null, null, false));
 
         return new Iterator<T>() {
             @Override
@@ -286,13 +170,8 @@ class MVStoreQueue<T> implements FileQueue<T> {
 
             @Override
             public void remove() {
-                loadLock.readLock().lock();
-                try {
-                    checkClose();
-                    mvMap.remove(cursor.getKey());
-                } finally {
-                    loadLock.readLock().unlock();
-                }
+                checkNotInOperation();
+                operationInStore(() -> mvMap.remove(cursor.getKey()));
             }
         };
     }
@@ -306,34 +185,26 @@ class MVStoreQueue<T> implements FileQueue<T> {
     @Override
     @Nonnull
     public <T1> T1[] toArray(@Nonnull T1[] a) {
-        checkClose();
         return stream().toArray((i) -> a);
     }
 
     @Override
     public boolean add(T t) {
-        checkClose();
-        if (null == t) {
-            return false;
-        }
-        //lock, 多线程下,mvMap的锁可能导致性能问题
-        writeLock.lock();
-        try {
-            doAdd(t);
-        } finally {
-            writeLock.unlock();
-        }
-        return true;
-    }
-
-    private void doAdd(T value) {
-        operationInStore(() -> {
-            doAdd0(value);
-            return null;
+        return operationInStore(() -> {
+            if (t == null) {
+                return false;
+            }
+            writeLock.lock();
+            try {
+                doAdd(t);
+                return true;
+            } finally {
+                writeLock.unlock();
+            }
         });
     }
 
-    private void doAdd0(T value) {
+    private void doAdd(T value) {
         mvMap.put(INDEX.incrementAndGet(this), value);
     }
 
@@ -344,24 +215,22 @@ class MVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public boolean containsAll(@Nonnull Collection<?> c) {
-        checkClose();
-        return mvMap.values().containsAll(c);
+        return operationInStore(() -> mvMap.values().containsAll(c), c::isEmpty);
     }
 
     @Override
     public boolean addAll(@Nonnull Collection<? extends T> c) {
-        checkClose();
-        writeLock.lock();
-        try {
-            return operationInStore(() -> {
-                for (T t : c) {
-                    doAdd0(t);
+        return operationInStore(() -> {
+            writeLock.lock();
+            try {
+                for (T value : c) {
+                    doAdd(value);
                 }
                 return true;
-            });
-        } finally {
-            writeLock.unlock();
-        }
+            } finally {
+                writeLock.unlock();
+            }
+        });
     }
 
     @Override
@@ -375,26 +244,18 @@ class MVStoreQueue<T> implements FileQueue<T> {
     }
 
     @Override
-    public void clear() {
-        if (closed) {
-            return;
-        }
-        operationInStore(() -> {
-            mvMap.clear();
-            INDEX.set(this, 0);
-            return null;
-        });
+    void clearInStore() {
+        mvMap.clear();
+        INDEX.set(this, 0);
     }
 
     @Override
     public boolean offer(T t) {
-        checkClose();
         return add(t);
     }
 
     @Override
     public T remove() {
-        checkClose();
         T data = poll();
         if (data == null) {
             throw new NoSuchElementException("No such element in file " + storageFile);
@@ -404,88 +265,66 @@ class MVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public T poll() {
-        if (closed) {
-            return null;
-        }
-        T removed;
-        try {
-            pollLock.lock();
-            removed = operationInStore(() -> {
-                Long key = mvMap.firstKey();
-                return key == null ? null : mvMap.remove(key);
-            });
-        } finally {
-            pollLock.unlock();
-        }
-        return removed;
+        return pollOne(true);
+    }
 
+    private T pollOne(boolean fifo) {
+        checkNotInOperation();
+        return operationInStore(() -> {
+            pollLock.lock();
+            try {
+                Long key = fifo ? mvMap.firstKey() : mvMap.lastKey();
+                return key == null ? null : mvMap.remove(key);
+            } finally {
+                pollLock.unlock();
+            }
+        }, () -> null);
     }
 
     @Override
     public int poll(int size, Collection<? super T> container) {
-        if (size <= 0 || closed) {
-            return 0;
-        }
-        pollLock.lock();
-        try {
-            return operationInStore(() -> pollMap(size, container, true));
-        } finally {
-            pollLock.unlock();
-        }
+        return pollBatch(size, container, true).count();
     }
 
     @Override
     public int pollLast(int size, Collection<? super T> container) {
-        if (size <= 0 || closed) {
-            return 0;
-        }
-        pollLock.lock();
-        try {
-            return operationInStore(() -> pollMap(size, container, false));
-        } finally {
-            pollLock.unlock();
-        }
+        return pollBatch(size, container, false).count();
     }
 
-    int pollTo0(int size, Collection<? super T> container) {
+    record BatchResult(int count, boolean rejected) {
+        static final BatchResult EMPTY = new BatchResult(0, false);
+    }
+
+    BatchResult pollBatch(int size, Collection<? super T> container, boolean fifo) {
         if (size <= 0) {
-            return 0;
+            return BatchResult.EMPTY;
         }
-        pollLock.lock();
-        try {
-            return pollMap(size, container, true);
-        } finally {
-            pollLock.unlock();
-        }
-    }
-
-    int pollLastTo0(int size, Collection<? super T> container) {
-        if (size <= 0) {
-            return 0;
-        }
-        pollLock.lock();
-        try {
-            return pollMap(size, container, false);
-        } finally {
-            pollLock.unlock();
-        }
-    }
-
-    private int pollMap(int size, Collection<? super T> container, boolean fifo) {
-        int n = 0;
-        while (n < size) {
-            Long key = fifo ? mvMap.firstKey() : mvMap.lastKey();
-            if (key == null) {
-                break;
+        checkNotInOperation();
+        return operationInStore(() -> {
+            pollLock.lock();
+            try {
+                int n = 0;
+                while (n < size) {
+                    Long key = fifo ? mvMap.firstKey() : mvMap.lastKey();
+                    if (key == null) {
+                        break;
+                    }
+                    T value = mvMap.get(key);
+                    if (value == null) {
+                        break;
+                    }
+                    // Keep the entry until the caller accepts it. Never replay a partially delivered batch.
+                    if (!container.add(value)) {
+                        return new BatchResult(n, true);
+                    }
+                    mvMap.remove(key);
+                    n++;
+                }
+                return n == 0 ? BatchResult.EMPTY : new BatchResult(n, false);
+            } finally {
+                pollLock.unlock();
             }
-            T value = mvMap.remove(key);
-            if (value == null) {
-                break;
-            }
-            container.add(value);
-            n++;
-        }
-        return n;
+        }, () -> BatchResult.EMPTY);
     }
 
     @Override
@@ -502,8 +341,7 @@ class MVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public T peek() {
-        checkClose();
-        return operationInStore(() -> mvMap.get(mvMap.firstKey()));
+        return operationInStore(() -> mvMap.get(mvMap.firstKey()), () -> null);
     }
 
 
@@ -541,6 +379,43 @@ class MVStoreQueue<T> implements FileQueue<T> {
         public <V> FileQueue.Builder<T> option(ConfigKey<V> key, V value) {
             this.options.put(key.getName(), value);
             return this;
+        }
+
+        @Override
+        public Sinks.Many<T> buildFluxProcessor(boolean clearWhenDispose) {
+            // Reactor signals termination before draining outstanding demand. Cancellation calls clear().
+            var queue = new FileQueueProxy<T>(build()) {
+                private volatile boolean terminating;
+
+                @Override
+                public void close() {
+                    terminating = true;
+                    if (isEmpty()) {
+                        super.close();
+                    }
+                }
+
+                @Override
+                public T poll() {
+                    T value = super.poll();
+                    if (terminating && isEmpty()) {
+                        super.close();
+                    }
+                    return value;
+                }
+
+                @Override
+                public void clear() {
+                    try {
+                        if (clearWhenDispose) {
+                            super.clear();
+                        }
+                    } finally {
+                        super.close();
+                    }
+                }
+            };
+            return Sinks.unsafe().many().unicast().onBackpressureBuffer(queue, queue::close);
         }
 
         @Override

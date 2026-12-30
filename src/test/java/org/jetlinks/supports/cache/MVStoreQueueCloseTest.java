@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -58,6 +59,62 @@ public class MVStoreQueueCloseTest {
                 queue.close();
             }
         }
+    }
+
+    @Test
+    public void waitingCloseDoesNotBlockAReentrantAdd() throws Exception {
+        FileQueue<Integer> queue = open(1);
+        queue.add(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        FutureTask<Integer> poll = new FutureTask<>(() -> queue.poll(1, new ArrayList<Integer>() {
+            @Override
+            public boolean add(Integer value) {
+                entered.countDown();
+                try {
+                    assertTrue(resume.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                queue.add(3);
+                return super.add(value);
+            }
+        }));
+        start(poll);
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        FutureTask<Void> close = new FutureTask<>(queue::close, null);
+        FutureTask<Void> write = new FutureTask<>(() -> assertThrows(IllegalStateException.class, () -> queue.add(2)), null);
+        try {
+            awaitBlocked(start(close));
+            awaitBlocked(start(write));
+        } finally {
+            resume.countDown();
+        }
+        assertEquals(1, (int) poll.get(5, TimeUnit.SECONDS));
+        close.get(5, TimeUnit.SECONDS);
+        write.get(5, TimeUnit.SECONDS);
+        FileQueue<Integer> reopened = open(1);
+        try {
+            assertEquals(Integer.valueOf(3), reopened.poll());
+            assertTrue(reopened.isEmpty());
+        } finally {
+            reopened.close();
+        }
+    }
+
+    private static Thread start(Runnable task) {
+        Thread thread = new Thread(task);
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    private static void awaitBlocked(Thread thread) {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.getState() != Thread.State.WAITING && System.nanoTime() < end) {
+            Thread.yield();
+        }
+        assertEquals(Thread.State.WAITING, thread.getState());
     }
 
     private void checkClose(int shards) throws Exception {
