@@ -6,6 +6,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -94,7 +95,7 @@ public class MVStoreQueueCloseTest {
     }
 
     @Test
-    public void oppositeBatchCallbacksCannotWaitForEachOthersExclusiveLock() throws Exception {
+    public void oppositeBatchCallbacksCannotWaitForEachOthersLocks() throws Exception {
         for (int shards : new int[]{1, 3}) {
             FileQueue<Integer> a = open(shards, "left-" + shards);
             FileQueue<Integer> b = open(shards, "right-" + shards);
@@ -124,10 +125,53 @@ public class MVStoreQueueCloseTest {
             @Override
             public boolean add(Integer value) {
                 awaitBoth(entered);
+                assertThrows(IllegalStateException.class, to::poll);
+                assertThrows(IllegalStateException.class, () -> to.pollLast(1, new ArrayList<>()));
                 assertThrows(IllegalStateException.class, to::clear);
                 assertThrows(IllegalStateException.class, to::close);
                 awaitBoth(checked);
                 return false;
+            }
+        }));
+        start(task);
+        return task;
+    }
+
+    @Test
+    public void nestedWritesFailWithoutBlockingOrReplayingTheOuterBatch() throws Exception {
+        FileQueue<Integer> a = open(1, "a");
+        FileQueue<Integer> b = open(1, "b");
+        var entered = new CountDownLatch(2);
+        var checked = new CountDownLatch(2);
+        var ab = checkWrite(a, b, entered, checked);
+        var ba = checkWrite(b, a, entered, checked);
+        assertTrue(ab.get(5, TimeUnit.SECONDS));
+        assertTrue(ba.get(5, TimeUnit.SECONDS));
+        for (var queue : List.of(a, b)) {
+            try {
+                assertEquals(Integer.valueOf(1), queue.poll());
+                assertTrue(queue.isEmpty());
+            } finally {
+                queue.close();
+            }
+        }
+    }
+
+    private static FutureTask<Boolean> checkWrite(FileQueue<Integer> from, FileQueue<Integer> to,
+                                                  CountDownLatch entered, CountDownLatch checked) {
+        var task = new FutureTask<>(() -> from.addAll(new AbstractList<Integer>() {
+            @Override
+            public Integer get(int index) {
+                awaitBoth(entered);
+                assertThrows(IllegalStateException.class, () -> to.add(2));
+                assertThrows(IllegalStateException.class, () -> to.addAll(List.of(3)));
+                awaitBoth(checked);
+                return 1;
+            }
+
+            @Override
+            public int size() {
+                return 1;
             }
         }));
         start(task);

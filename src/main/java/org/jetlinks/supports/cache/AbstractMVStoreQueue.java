@@ -4,6 +4,7 @@ import org.h2.mvstore.MVStore;
 import org.jetlinks.core.cache.FileQueue;
 
 import java.time.Duration;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Supplier;
 
@@ -63,29 +64,46 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
         }
     }
 
-    static <R> R inBatch(Supplier<R> operation) {
-        if (IN_BATCH.get() != null) {
-            return operation.get();
+    final <R> R inBatch(Lock lock, Supplier<R> operation) {
+        // Acquire the outer operation's lock normally. Only nested calls must avoid waiting.
+        acquire(lock);
+        boolean outer = IN_BATCH.get() == null;
+        if (outer) {
+            IN_BATCH.set(true);
         }
-        IN_BATCH.set(true);
         try {
             return operation.get();
         } finally {
-            IN_BATCH.remove();
+            if (outer) {
+                IN_BATCH.remove();
+            }
+            lock.unlock();
+        }
+    }
+
+    private boolean tryAcquire(Lock lock) {
+        if (lock.tryLock()) {
+            return true;
+        }
+        if (IN_BATCH.get() != null) {
+            throw new IllegalStateException("Cannot wait for file queue " + name + " from a batch callback");
+        }
+        return false;
+    }
+
+    final void acquire(Lock lock) {
+        if (!tryAcquire(lock)) {
+            lock.lock();
         }
     }
 
     private void lockExclusive(boolean close) {
         checkNotInOperation();
-        // Two collection callbacks can each hold a different queue's read lock. Neither may wait for the other.
-        boolean inBatch = IN_BATCH.get() != null;
-        if (inBatch && !loadLock.writeLock().tryLock()) {
-            throw new IllegalStateException("Cannot wait for file queue " + name + " from a batch callback");
-        }
+        boolean acquired = tryAcquire(loadLock.writeLock());
         if (close) {
             closing = true;
         }
-        if (!inBatch) {
+        if (!acquired) {
             loadLock.writeLock().lock();
         }
     }
@@ -96,9 +114,7 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
         }
         // A queued close must not block a transfer from another queue whose close is also waiting.
         // tryLock bypasses queued writers. Recheck admission under the lock in case close just started.
-        if (!loadLock.readLock().tryLock()) {
-            loadLock.readLock().lock();
-        }
+        acquire(loadLock.readLock());
         if (closing && loadLock.getReadHoldCount() == 1) {
             loadLock.readLock().unlock();
             return false;

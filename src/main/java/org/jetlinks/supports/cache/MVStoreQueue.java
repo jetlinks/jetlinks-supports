@@ -192,7 +192,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
             if (t == null) {
                 return false;
             }
-            writeLock.lock();
+            acquire(writeLock);
             try {
                 doAdd(t);
                 return true;
@@ -218,16 +218,11 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
 
     @Override
     public boolean addAll(@Nonnull Collection<? extends T> c) {
-        return operationInStore(() -> inBatch(() -> {
-            writeLock.lock();
-            try {
-                for (T value : c) {
-                    doAdd(value);
-                }
-                return true;
-            } finally {
-                writeLock.unlock();
+        return operationInStore(() -> inBatch(writeLock, () -> {
+            for (T value : c) {
+                doAdd(value);
             }
+            return true;
         }));
     }
 
@@ -269,7 +264,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
     private T pollOne(boolean fifo) {
         checkNotInOperation();
         return operationInStore(() -> {
-            pollLock.lock();
+            acquire(pollLock);
             try {
                 Long key = fifo ? mvMap.firstKey() : mvMap.lastKey();
                 return key == null ? null : mvMap.remove(key);
@@ -298,30 +293,25 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
             return BatchResult.EMPTY;
         }
         checkNotInOperation();
-        return operationInStore(() -> inBatch(() -> {
-            pollLock.lock();
-            try {
-                int n = 0;
-                while (n < size) {
-                    Long key = fifo ? mvMap.firstKey() : mvMap.lastKey();
-                    if (key == null) {
-                        break;
-                    }
-                    T value = mvMap.get(key);
-                    if (value == null) {
-                        break;
-                    }
-                    // Acceptance and durable removal are separate. A storage failure between them can redeliver this item.
-                    if (!container.add(value)) {
-                        return new BatchResult(n, true);
-                    }
-                    mvMap.remove(key);
-                    n++;
+        return operationInStore(() -> inBatch(pollLock, () -> {
+            int n = 0;
+            while (n < size) {
+                Long key = fifo ? mvMap.firstKey() : mvMap.lastKey();
+                if (key == null) {
+                    break;
                 }
-                return n == 0 ? BatchResult.EMPTY : new BatchResult(n, false);
-            } finally {
-                pollLock.unlock();
+                T value = mvMap.get(key);
+                if (value == null) {
+                    break;
+                }
+                // Acceptance and durable removal are separate. A storage failure between them can redeliver this item.
+                if (!container.add(value)) {
+                    return new BatchResult(n, true);
+                }
+                mvMap.remove(key);
+                n++;
             }
+            return n == 0 ? BatchResult.EMPTY : new BatchResult(n, false);
         }), () -> BatchResult.EMPTY);
     }
 
