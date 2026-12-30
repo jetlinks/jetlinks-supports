@@ -3,6 +3,7 @@ package org.jetlinks.supports.utils;
 import org.h2.mvstore.DataUtils;
 import org.h2.mvstore.MVStore;
 import org.h2.mvstore.MVStoreException;
+import org.h2.mvstore.type.ObjectDataType;
 import org.jetlinks.core.cache.FileQueue;
 import org.junit.Rule;
 import org.junit.Test;
@@ -10,6 +11,7 @@ import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -99,6 +101,45 @@ public class MVStoreUtilsTest {
         assertArrayEquals(new File[]{file}, folder.getRoot().listFiles());
         try (MVStore reopened = MVStore.open(file.getAbsolutePath())) {
             assertEquals("original", reopened.openMap("data").get(1));
+        }
+    }
+
+    @Test
+    public void failedValueDecodePreservesQueueForTheNextOpen() {
+        for (int shards : new int[]{1, 3}) {
+            var builder = FileQueue.<Integer>builder()
+                .path(folder.getRoot().toPath())
+                .name("decode-" + shards)
+                .option("concurrency", shards);
+            FileQueue<Integer> queue = builder.build();
+            try {
+                queue.addAll(List.of(1, 2, 3));
+            } finally {
+                queue.close();
+            }
+
+            var failure = new IllegalStateException("decoder unavailable");
+            AtomicBoolean first = new AtomicBoolean(true);
+            builder.option("valueType", new ObjectDataType() {
+                @Override
+                public Object read(ByteBuffer buffer) {
+                    if (first.getAndSet(false)) {
+                        throw failure;
+                    }
+                    return super.read(buffer);
+                }
+            });
+            MVStoreException error = assertThrows(MVStoreException.class, () -> builder.build().close());
+            assertSame(failure, error.getCause());
+
+            FileQueue<Integer> reopened = builder.build();
+            try {
+                List<Integer> values = new ArrayList<>();
+                reopened.poll(4, values);
+                assertEquals(List.of(1, 2, 3), values);
+            } finally {
+                reopened.close();
+            }
         }
     }
 

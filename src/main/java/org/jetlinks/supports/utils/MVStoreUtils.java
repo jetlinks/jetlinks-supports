@@ -46,16 +46,8 @@ public class MVStoreUtils {
     public static <K, V> MVMap<K, V> openMap(MVStore store,
                                              String name,
                                              MVMap.MapBuilder<MVMap<K, V>, K, V> builder) {
-        try {
-            return store.openMap(name, builder);
-        } catch (Throwable error) {
-            store.removeMap(name);
-            log.warn("Open MVStore Map[{}] error,Maybe the file [{}] is broken?",
-                     name,
-                     store.getFileStore().getFileName(),
-                     error);
-            return store.openMap(name, builder);
-        }
+        // A codec failure can look like a corrupt page. Leave the map intact for a later open.
+        return store.openMap(name, builder);
     }
 
     public interface MVStoreOpening {
