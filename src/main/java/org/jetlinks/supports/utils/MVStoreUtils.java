@@ -22,6 +22,9 @@ public class MVStoreUtils {
         hooks.add(hook);
     }
 
+    /**
+     * 文件仍被占用时直接抛出锁冲突异常。原持有者关闭后，调用方可以重新打开同一路径。
+     */
     public static MVStore open(File file,
                                String operationName,
                                Function<MVStore.Builder, MVStore.Builder> customizer) {
@@ -108,12 +111,20 @@ public class MVStoreUtils {
                 return res;
             } catch (Throwable e) {
                 this.error = null;
-                if (file.exists()) {
-                    return tryRecovery(customizer, e, handler);
-                } else {
+                if (isFileLocked(e) || !file.exists()) {
                     throw e;
                 }
+                return tryRecovery(customizer, e, handler);
             }
+        }
+
+        private static boolean isFileLocked(Throwable error) {
+            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                if (cause instanceof MVStoreException ex && ex.getErrorCode() == DataUtils.ERROR_FILE_LOCKED) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @SuppressWarnings("all")
@@ -138,6 +149,10 @@ public class MVStoreUtils {
                 return handler.apply(open0(customizer));
             } catch (Throwable err) {
                 err.addSuppressed(reason);
+                // Another owner may have opened the file while recovery was starting.
+                if (isFileLocked(err)) {
+                    throw err;
+                }
                 this.error = err;
                 fireEvent(Action.recoverFail);
                 try {
