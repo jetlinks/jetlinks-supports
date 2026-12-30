@@ -25,15 +25,67 @@ public class MVStoreQueueCloseTest {
     @Rule
     public final TemporaryFolder folder = new TemporaryFolder();
 
-    private FileQueue<Integer> open(int shards) {
+    private AbstractMVStoreQueue<Integer> open(int shards) {
         return open(shards, "queue-" + shards);
     }
 
-    private FileQueue<Integer> open(int shards, String name) {
+    private AbstractMVStoreQueue<Integer> open(int shards, String name) {
         Path dir = folder.getRoot().toPath();
         return shards == 1
             ? new MVStoreQueue<>(dir, name, Map.of())
             : new ConcurrencyMVStoreQueue<>(dir, name, Map.of(), shards);
+    }
+
+    @Test
+    public void autoReopenAppendsAfterTheLastPersistedKey() {
+        for (int shards : new int[]{1, 3}) {
+            var queue = open(shards);
+            try {
+                queue.add(1);
+                queue.store.commit();
+                queue.store.closeImmediately();
+
+                var other = open(shards);
+                try {
+                    other.addAll(List.of(2, 3));
+                } finally {
+                    other.close();
+                }
+
+                assertTrue(queue.add(4));
+                List<Integer> values = new ArrayList<>();
+                queue.poll(5, values);
+                assertEquals(List.of(1, 2, 3, 4), values);
+            } finally {
+                queue.close();
+            }
+        }
+    }
+
+    @Test
+    public void flushPersistsBothRemovalAndAppendBeforeAbruptClose() {
+        for (int shards : new int[]{1, 3}) {
+            var queue = open(shards);
+            try {
+                queue.store.setAutoCommitDelay(0);
+                queue.addAll(List.of(1, 2, 3));
+                queue.store.commit();
+                assertEquals(Integer.valueOf(1), queue.poll());
+                queue.add(4);
+                queue.flush();
+            } finally {
+                queue.store.closeImmediately();
+            }
+
+            var reopened = open(shards);
+            try {
+                List<Integer> values = new ArrayList<>();
+                reopened.poll(4, values);
+                assertEquals(List.of(2, 3, 4), values);
+            } finally {
+                reopened.close();
+            }
+        }
     }
 
     @Test

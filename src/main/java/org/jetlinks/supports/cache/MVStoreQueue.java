@@ -14,7 +14,6 @@ import javax.annotation.Nonnull;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
-import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -25,13 +24,10 @@ import java.util.concurrent.locks.ReentrantLock;
 @Slf4j
 class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
 
-    @SuppressWarnings("all")
-    private final static AtomicLongFieldUpdater<MVStoreQueue> INDEX =
-        AtomicLongFieldUpdater.newUpdater(MVStoreQueue.class, "index");
-
     private MVMap<Long, T> mvMap;
 
-    private volatile long index = 0;
+    // Appends hold writeLock. Clear and reopen hold the owner's exclusive lifecycle lock.
+    private long index;
 
     private final Path storageFile;
 
@@ -57,7 +53,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
         this.options = null;
         this.mvMap = mvMap;
         if (!mvMap.isEmpty()) {
-            INDEX.set(this, mvMap.lastKey());
+            index = mvMap.lastKey();
         }
     }
 
@@ -75,8 +71,8 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
                     mapBuilder.valueType(((DataType<T>) type));
                 }
                 mvMap = MVStoreUtils.openMap(store, "queue", mapBuilder);
-                if (!mvMap.isEmpty() && index == 0) {
-                    INDEX.set(this, mvMap.lastKey());
+                if (!mvMap.isEmpty()) {
+                    index = Math.max(index, mvMap.lastKey());
                 }
                 return store;
             });
@@ -203,7 +199,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
     }
 
     private void doAdd(T value) {
-        mvMap.put(INDEX.incrementAndGet(this), value);
+        mvMap.put(++index, value);
     }
 
     @Override
@@ -239,7 +235,7 @@ class MVStoreQueue<T> extends AbstractMVStoreQueue<T> {
     @Override
     void clearInStore() {
         mvMap.clear();
-        INDEX.set(this, 0);
+        index = 0;
     }
 
     @Override

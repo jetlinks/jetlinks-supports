@@ -3,7 +3,6 @@ package org.jetlinks.supports.cache;
 import org.h2.mvstore.MVStore;
 import org.jetlinks.core.cache.FileQueue;
 
-import java.time.Duration;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Supplier;
@@ -168,7 +167,8 @@ abstract class AbstractMVStoreQueue<T> implements FileQueue<T> {
         }
         try {
             if (store != null && !store.isClosed()) {
-                store.compactFile((int) Duration.ofSeconds(30).toMillis());
+                store.commit();
+                store.sync();
             }
         } finally {
             loadLock.readLock().unlock();
