@@ -6,20 +6,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.h2.mvstore.MVMap;
 import org.h2.mvstore.MVStore;
 import org.h2.mvstore.type.DataType;
-import org.jetlinks.core.cache.FileQueue;
 import org.jetlinks.supports.utils.MVStoreUtils;
 import org.springframework.util.CompositeIterator;
 
 import javax.annotation.Nonnull;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.Callable;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.ReadWriteLock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * 基于 <a href="http://www.h2database.com/html/mvstore.html">h2database mvstore</a>实现的本地队列,可使用此队列进行数据本地持久化
@@ -27,9 +21,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * @param <T> Type
  */
 @Slf4j
-class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
-
-    private MVStore store;
+class ConcurrencyMVStoreQueue<T> extends AbstractMVStoreQueue<T> {
 
     private final AtomicInteger inc = new AtomicInteger();
     private final AtomicInteger pollCursor = new AtomicInteger();
@@ -37,21 +29,17 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
 
     private final List<MVStoreQueue<T>> queues;
     private final Path filePath;
-    private final String name;
     private final Map<String, Object> options;
     private final int concurrency;
-    private final AtomicBoolean loading = new AtomicBoolean();
-    private final ReadWriteLock loadLock = new ReentrantReadWriteLock();
-    private boolean closed;
 
     @SneakyThrows
     ConcurrencyMVStoreQueue(Path filePath,
                             String name,
                             Map<String, Object> options,
                             int concurrency) {
+        super(name);
         Files.createDirectories(filePath);
         this.filePath = filePath;
-        this.name = name;
         this.options = options;
         this.concurrency = concurrency;
         this.queues = new ArrayList<>(concurrency);
@@ -61,116 +49,66 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
                 return inc.accumulateAndGet(1, (a, b) -> a + 1 >= queues.size() ? 0 : a + 1);
             }
         };
-        init();
-
+        store = openStore();
     }
 
-    private void init() {
-        loadLock.writeLock().lock();
-        try {
-            if (!loading.compareAndSet(false, true) || closed) {
-                return;
-            }
-            if (store != null) {
-                store.close(1000);
-            }
-            store = MVStoreUtils.open(
-                filePath.resolve(name).toFile(),
-                name,
-                builder -> MVStoreQueue.applyStoreOptions(builder, options, 64, 64 * 1024)
-                    .backgroundExceptionHandler(((t, e) -> log.warn("{} UncaughtException", name, e))),
-                store -> {
-                    queues.clear();
-                    Object type = options.get("valueType");
-                    MVMap.Builder<Long, T> mapBuilder = new MVMap.Builder<>();
-                    if (type instanceof DataType) {
-                        mapBuilder.valueType(((DataType<T>) type));
-                    }
-                    Set<String> queueNames = new HashSet<>();
-                    for (int i = 0; i < concurrency; i++) {
-                        String mapName = i == 0 ? "queue" : "queue_" + i;
-                        queueNames.add(mapName);
-                        queues.add(new MVStoreQueue<>(MVStoreUtils.openMap(store, mapName, mapBuilder)));
-                    }
-                    for (String mapName : store.getMapNames()) {
-                        if (mapName.startsWith("queue")) {
-                            //缩小了并行度?
-                            if (queueNames.add(mapName)) {
-                                queues.add(new MVStoreQueue<>(MVStoreUtils.openMap(store, mapName, mapBuilder)));
-                            }
+    @Override
+    MVStore openStore() {
+        return MVStoreUtils.open(
+            filePath.resolve(name).toFile(),
+            name,
+            builder -> MVStoreQueue.applyStoreOptions(builder, options, 64, 64 * 1024)
+                .backgroundExceptionHandler(((t, e) -> log.warn("{} UncaughtException", name, e))),
+            store -> {
+                queues.clear();
+                Object type = options.get("valueType");
+                MVMap.Builder<Long, T> mapBuilder = new MVMap.Builder<>();
+                if (type instanceof DataType) {
+                    mapBuilder.valueType(((DataType<T>) type));
+                }
+                Set<String> queueNames = new HashSet<>();
+                for (int i = 0; i < concurrency; i++) {
+                    String mapName = i == 0 ? "queue" : "queue_" + i;
+                    queueNames.add(mapName);
+                    queues.add(new MVStoreQueue<>(MVStoreUtils.openMap(store, mapName, mapBuilder)));
+                }
+                for (String mapName : store.getMapNames()) {
+                    if (mapName.startsWith("queue")) {
+                        //缩小了并行度?
+                        if (queueNames.add(mapName)) {
+                            queues.add(new MVStoreQueue<>(MVStoreUtils.openMap(store, mapName, mapBuilder)));
                         }
                     }
-                    return store;
                 }
-            );
-        } finally {
-            loading.set(false);
-            loadLock.writeLock().unlock();
-        }
-
-    }
-
-    @SneakyThrows
-    private <X> X operationInStore(Callable<X> call) {
-        int retry = 0;
-        Throwable error;
-        do {
-            loadLock.readLock().lock();
-            try {
-                return call.call();
-            } catch (Throwable e) {
-                error = e;
-                log.warn("operation mvstore failed!", e);
-            } finally {
-                loadLock.readLock().unlock();
+                return store;
             }
-            init();
-        } while (retry++ == 0);
-        throw error;
+        );
     }
 
     @Override
     public void close() {
-        if (closed || store.isClosed()) {
-            return;
-        }
-        closed = true;
-        if (size() >= 100_0000) {
-            store.close(20_000);
-        } else {
-            store.close(-1);
-        }
+        super.close();
         QUEUE_HOLDER.remove();
     }
 
     @Override
-    public void flush() {
-        if (store.isClosed()) {
-            return;
-        }
-        // store.commit();
-        store.compactFile((int) Duration.ofSeconds(30).toMillis());
-    }
-
-    @Override
     public T removeFirst() {
-        return operationInStore(() -> pollOne(true));
+        return poll();
     }
 
     @Override
     public T removeLast() {
-        return operationInStore(() -> pollOne(false));
+        checkNotInOperation();
+        return operationInStore(() -> pollOne(false), () -> null);
     }
 
     @Override
-    public int size() {
-        return operationInStore(() -> {
-            int size = 0;
-            for (MVStoreQueue<T> queue : queues) {
-                size += queue.size();
-            }
-            return size;
-        });
+    int sizeInStore() {
+        int size = 0;
+        for (MVStoreQueue<T> queue : queues) {
+            size += queue.size();
+        }
+        return size;
     }
 
     @Override
@@ -182,7 +120,7 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
                 }
             }
             return true;
-        });
+        }, () -> true);
     }
 
     @Override
@@ -193,11 +131,13 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
     @Override
     @Nonnull
     public Iterator<T> iterator() {
-        CompositeIterator<T> iterator = new CompositeIterator<>();
-        for (MVStoreQueue<T> queue : queues) {
-            iterator.add(queue.iterator());
-        }
-        return iterator;
+        return operationInStore(() -> {
+            CompositeIterator<T> iterator = new CompositeIterator<>();
+            for (MVStoreQueue<T> queue : queues) {
+                iterator.add(queue.iterator());
+            }
+            return iterator;
+        });
     }
 
     @Override
@@ -248,20 +188,15 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
     }
 
     @Override
-    public void clear() {
-        operationInStore(() -> {
-            for (MVStoreQueue<T> queue : queues) {
-                queue.clear();
-            }
-            return null;
-        });
+    void clearInStore() {
+        for (MVStoreQueue<T> queue : queues) {
+            queue.clearInStore();
+        }
     }
 
     @Override
     public boolean offer(T t) {
-        return operationInStore(() -> queues
-            .get(QUEUE_HOLDER.get())
-            .offer(t));
+        return add(t);
     }
 
     @Override
@@ -275,7 +210,8 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public T poll() {
-        return operationInStore(() -> pollOne(true));
+        checkNotInOperation();
+        return operationInStore(() -> pollOne(true), () -> null);
     }
 
     @Override
@@ -283,7 +219,8 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
         if (size <= 0) {
             return 0;
         }
-        return operationInStore(() -> pollShardsFair(size, container, true));
+        checkNotInOperation();
+        return operationInStore(() -> pollShardsFair(size, container, true), () -> 0);
     }
 
     @Override
@@ -291,7 +228,8 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
         if (size <= 0) {
             return 0;
         }
-        return operationInStore(() -> pollShardsFair(size, container, false));
+        checkNotInOperation();
+        return operationInStore(() -> pollShardsFair(size, container, false), () -> 0);
     }
 
     @Override
@@ -307,7 +245,7 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
 
     @Override
     public T peek() {
-        return operationInStore(this::peekFromCursor);
+        return operationInStore(this::peekFromCursor, () -> null);
     }
 
     /**
@@ -352,29 +290,20 @@ class ConcurrencyMVStoreQueue<T> implements FileQueue<T> {
         }
         int start = nextPollStart(shards);
         int n = 0;
-        for (int k = 0; k < shards; k++) {
-            int remainingShards = shards - k;
-            int remaining = size - n;
-            int share = (remaining + remainingShards - 1) / remainingShards;
-            n += pollShard(shardIndex(start, k, shards), share, container, fifo);
-            if (n >= size) {
-                return n;
-            }
-        }
-        if (n < size) {
-            for (int k = 0; k < shards; k++) {
-                n += pollShard(shardIndex(start, k, shards), size - n, container, fifo);
-                if (n >= size) {
+        // Share the first pass fairly, then fill any remaining capacity from busy shards.
+        for (int pass = 0; pass < 2 && n < size; pass++) {
+            for (int k = 0; k < shards && n < size; k++) {
+                int remaining = size - n;
+                int share = pass == 0 ? 1 + (remaining - 1) / (shards - k) : remaining;
+                MVStoreQueue<T> shard = queues.get(shardIndex(start, k, shards));
+                MVStoreQueue.BatchResult result = shard.pollBatch(share, container, fifo);
+                n += result.count();
+                if (result.rejected()) {
                     return n;
                 }
             }
         }
         return n;
-    }
-
-    private int pollShard(int index, int share, Collection<? super T> container, boolean fifo) {
-        MVStoreQueue<T> shard = queues.get(index);
-        return fifo ? shard.pollTo0(share, container) : shard.pollLastTo0(share, container);
     }
 
     private T peekFromCursor() {
